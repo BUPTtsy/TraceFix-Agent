@@ -1,12 +1,13 @@
 from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
 from tracefix.model.gateway import ModelResult
-from tracefix.runtime.contracts import BrowserAction, Decision, RunStatus
+from tracefix.runtime.contracts import BrowserAction, Decision, Phase, RunStatus
 from tracefix.runtime.smoke import PNG, make_engine
 from tracefix.tools.handlers import build_runtime_tools
-from tracefix.workers.contracts import WorkerTask
+from tracefix.workers.contracts import WorkerResult, WorkerTask
 from tracefix.workers.runtime import IsolatedGuiScout
 
 
@@ -124,3 +125,76 @@ async def test_gui_scout_constructs_child_engine_with_worker_model(
     assert captured == [worker_model]
     assert captured_tools == [expected_local_tools]
     assert parent_engine.worker_model is worker_model
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('legacy_mode_at', ['registration', 'execution'])
+async def test_delegate_ignores_obsolete_agent_mode(tmp_path, monkeypatch, legacy_mode_at):
+    monkeypatch.delenv('TRACEFIX_AGENT_MODE', raising=False)
+    if legacy_mode_at == 'registration':
+        monkeypatch.setenv('TRACEFIX_AGENT_MODE', 'single')
+    engine, state = make_engine(tmp_path)
+    state.phase = Phase.DIAGNOSE
+    engine.store.save(state)
+    engine.model_call = AsyncMock(return_value=WorkerResult(summary='只读委派完成'))
+    runtime = build_runtime_tools(engine, state, None)
+    assert runtime.registry.contains('agent.delegate', state.phase)
+    assert runtime.registry.get('Agent', state.phase).name == 'agent.delegate'
+    if legacy_mode_at == 'execution':
+        monkeypatch.setenv('TRACEFIX_AGENT_MODE', 'single')
+
+    result = await runtime.handlers['agent.delegate']({
+        'task_id': 'delegation', 'role': 'evidence-reviewer', 'phase': 'DIAGNOSE',
+        'objective': '验证历史环境变量不再影响只读子 Agent 委派执行',
+        'prompt': '仅返回委派完成的结构化结果，不读取文件、写入补丁或执行其他工具。',
+        'allowed_tools': [], 'allowed_files': [], 'expected_output': '结构化结果',
+        'completion_criteria': ['委派成功'], 'constraints': ['不使用工具']}, 'delegate-call')
+
+    assert result.summary == '只读委派完成'
+    engine.model_call.assert_awaited_once()
+    child, schema, context = engine.model_call.call_args.args
+    assert child.parent_run_id == state.run_id
+    assert schema is WorkerResult
+    assert context['worker_depth'] == 1
+    worker = build_runtime_tools(engine, child, WorkerResult, context)
+    assert not worker.registry.contains('agent.delegate')
+    assert not worker.registry.contains('Agent')
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('browser_workers,depth,finished,should_dispatch', [
+    ('1', 0, False, True),
+    ('0', 0, False, False),
+    ('1', 1, False, False),
+    ('1', 0, True, False),
+])
+async def test_gui_discovery_uses_worker_controls_with_obsolete_agent_mode(
+        tmp_path, monkeypatch, browser_workers, depth, finished, should_dispatch):
+    monkeypatch.setenv('TRACEFIX_AGENT_MODE', 'single')
+    monkeypatch.setenv('TRACEFIX_BROWSER_WORKERS', browser_workers)
+    engine, state = make_engine(tmp_path)
+    engine.subagent_depth = depth
+    engine.store.save(state)
+    if finished:
+        engine.event(state, 'subtask.discover.finished', {'status': 'completed'})
+    runtime = Mock()
+    runtime.dispatch = AsyncMock(return_value=WorkerResult(summary='独立 GUI 探索完成'))
+    runtime_factory = Mock(return_value=runtime)
+    monkeypatch.setattr('tracefix.workers.SubAgentRuntime', runtime_factory)
+
+    await engine.discover(state)
+
+    if should_dispatch:
+        runtime.dispatch.assert_awaited_once()
+        task = runtime.dispatch.call_args.args[0]
+        assert task.role == 'gui-scout'
+        assert task.run_id == state.run_id
+        assert state.subtask_refs
+        stored = engine.get(state, state.subtask_refs[0])
+        assert stored['summary'] == '独立 GUI 探索完成'
+        runtime.close.assert_called_once()
+    else:
+        runtime_factory.assert_not_called()
+        runtime.dispatch.assert_not_awaited()
+    assert not any(event['type'] == 'subtask.discover.disabled'
+                   for event in engine.store.trace(state.run_id, state.scope_id))

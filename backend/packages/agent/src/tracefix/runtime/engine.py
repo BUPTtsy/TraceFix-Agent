@@ -2178,9 +2178,6 @@ class Engine:
         return list(records.values())
 
     async def discover(self, s):
-        if os.getenv('TRACEFIX_AGENT_MODE', '').lower() == 'single':
-            self.event(s, 'subtask.discover.disabled', {'agent_mode': 'single'})
-            return
         from tracefix.workers import HierarchyTrace, IsolatedGuiScout, SubAgentRuntime, WorkerTask
         # GUI scout 仅由父 Run 派发；已完成记录和深度检查阻止重复或递归探索。
         if os.getenv('TRACEFIX_BROWSER_WORKERS', '0') != '1' or getattr(self, 'subagent_depth', 0):

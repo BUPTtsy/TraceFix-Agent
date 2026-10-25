@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import os
 from dataclasses import dataclass, field
 
 from pydantic import ConfigDict, Field
@@ -122,14 +121,12 @@ def build_runtime_tools(engine, state, schema, context=None, validate_output=Non
     register_task_tools(engine, state, context, bind)
     register_web_tools(engine, state, context, bind)
 
-    if not worker_mode and os.getenv('TRACEFIX_AGENT_MODE', '').lower() != 'single':
+    if not worker_mode:
         from tracefix.workers.contracts import WorkerResult, WorkerTask
         from tracefix.tools.supervisor import supervisor_tools
         from tracefix.runtime.contracts import Usage, new_id
 
         async def delegate(arguments, call_id):
-            if os.getenv('TRACEFIX_AGENT_MODE', '').lower() == 'single':
-                raise ToolRejected('single 模式禁用模型子 Agent 委派')
             # WorkerTask 契约不含写权限字段；宿主模型只做检测与验收，子 Agent 一律只读。
             task = WorkerTask.from_delegate_args(arguments, run_id=state.run_id,
                                                 source_revision=state.revision)
