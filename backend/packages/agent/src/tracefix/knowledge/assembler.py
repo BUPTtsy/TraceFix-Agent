@@ -100,7 +100,7 @@ class ContextAssembler:
     排查确认模型实际看到的内容。
     """
 
-    ORDER = ('policy', 'project_instructions', 'detection_rules', 'repair_source', 'skill_index', 'skills',
+    ORDER = ('policy', 'project_instructions', 'detection_rules', 'rule_trigger_checklist', 'repair_source', 'skill_index', 'skills',
              'goal', 'test_spec', 'failure_baseline', 'baseline_validation_refs',
              'allowed_files', 'protected_paths', 'current_diff', 'latest_verification',
              'task', 'user_guidance', 'review_guidance', 'working_memory',

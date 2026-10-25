@@ -435,13 +435,27 @@ class Engine:
         return [rule for rule in rules if rule_applies(rule, phase=phase or str(s.phase),
                 url=observation.get('url') or s.url, paths=paths)]
 
-    def inject_rules(self, s, context):
-        cards = context.get('cards')
-        paths = [card['path'] for card in cards if 'path' in card] if cards else None
-        injection = render_rule_context(self.active_rules(s, observation=context.get('observation'), paths=paths))
+    def planning_rules(self, s):
+        """检查计划会逐条判定且依赖页面证据的冻结规则；供 TestSpec 编译和探索触发，不按阶段或当前 URL 过滤。"""
+        if not self.rule_resolver:
+            return []
+        from fnmatch import fnmatchcase
+        paths = list(self.workspace.files())
+        return [rule for rule in self.frozen_check_rules(s) if rule.detection.type != 'static'
+                and (not rule.scope.path_globs or any(fnmatchcase(path, pattern)
+                     for path in paths for pattern in rule.scope.path_globs))]
+
+    def inject_rules(self, s, context, *, planning=False):
+        if planning:
+            injection = render_rule_context(self.planning_rules(s), planning=True)
+        else:
+            cards = context.get('cards')
+            paths = [card['path'] for card in cards if 'path' in card] if cards else None
+            injection = render_rule_context(self.active_rules(s, observation=context.get('observation'), paths=paths))
         self.event(s, 'rules.injected', {'rule_ids': injection['rule_ids'],
             'rule_versions': injection['rule_versions'], 'tokens': injection['tokens'],
-            'snapshot_hash': s.rule_snapshot_hash, 'context_hash': injection['snapshot_hash']})
+            'snapshot_hash': s.rule_snapshot_hash, 'context_hash': injection['snapshot_hash'],
+            'planning': planning})
         return {**context, 'detection_rules': injection, 'rule_snapshot_hash': s.rule_snapshot_hash}
 
     def ensure_rule_snapshot(self, s):
@@ -1398,7 +1412,8 @@ class Engine:
                 'category': error.category, 'details': redact(error.details)})
             raise
 
-    async def model_call(self, s, schema, ctx, image=None, validate_output=None, message_history=None):
+    async def model_call(self, s, schema, ctx, image=None, validate_output=None, message_history=None,
+                         rule_planning=False):
         ctx = {**ctx, 'phase': str(s.phase), 'execution_mode': s.execution_mode,
                'workspace_root': str(self.workspace.root),
                'execution_profile': self.profile.model_dump(mode='json')}
@@ -1417,7 +1432,7 @@ class Engine:
         logical_call = s.budget.model_calls + 1
         ctx = self.guidance_context(s, ctx, logical_call)
         if self.rule_resolver:
-            ctx = self.inject_rules(s, ctx)
+            ctx = self.inject_rules(s, ctx, planning=rule_planning)
         ctx = self.inject_skills(s, ctx)
         original_validation = validate_output
 
@@ -2307,13 +2322,13 @@ class Engine:
             return self.output(self.changed(s, observation_ref=ref, step=3), 'prelude')
         if not s.test_spec_ref:
             observation = self.get(s, s.observation_ref)
-            rules = self.active_rules(s, str(Phase.PREPARE))
+            # 规则由冻结检查计划判定；这里只让 TestSpec 的授权动作与前置条件覆盖规则触发路径。
             spec = await self.model_call(s, TestSpec, {'goal': s.goal, 'url': s.url,
                 'observation': observation,
-                'detection_rules': [rule.summary() for rule in rules],
                 'instruction': '根据用户目标、首次只读观测及授权源码编译 TestSpec。用 Glob/Grep/Read 核对相关组件、可访问名称和事件绑定，不能仅凭截图判断可操作元素。授权动作必须使用 schema 枚举；'
                                '定位器使用页面中的完整可访问名称；保留用户要求的刷新后断言，并提供独立回归场景。'},
-                validate_output=lambda candidate: validate_spec_observation(candidate, observation))
+                validate_output=lambda candidate: validate_spec_observation(candidate, observation),
+                rule_planning=True)
             validate_spec_observation(spec, observation)
             ref = self.put(s, spec.model_dump(), name='测试规范')
             s = self.changed(s, test_spec_ref=ref, test_spec_hash=digest(spec))
@@ -2364,7 +2379,17 @@ class Engine:
         plan = self.get(s, s.replay_plan_ref) if s.replay_plan_ref else []
         context = build_context(s, spec.model_dump(), obs, pairs=[{'action': a, 'result': 'see current observation'} for a in plan[-4:]],
                                 rules=self.active_rules(s, str(Phase.EXPLORE)))
+        # 检查计划只能用探索留下的观测判定规则；清单让模型知道去哪里、做什么，引用仍限于当前注入的 detection_rules。
+        checklist = [{'id': rule.id, 'name': rule.name, 'check': rule.detection.model_dump(mode='json'),
+                      'url_patterns': rule.scope.url_patterns} for rule in self.planning_rules(s)]
+        if checklist:
+            context['rule_trigger_checklist'] = checklist
         context['instruction'] = '结合最新页面语义观测与授权源码识别可操作元素；用 Glob/Grep/Read 核对文案、组件、事件绑定和状态条件，不能仅凭截图或源码猜测页面目标。浏览器动作必须通过原生浏览器工具执行，每次只调用一个工具，并等待最新观测。必须匹配当前 observation_id 和 element_ref。完成请求的交互后返回 finish；它只是请求运行时执行确定性断言检查。'
+        if checklist:
+            context['instruction'] += ('rule_trigger_checklist 中的规则会在 finish 后由检查计划逐条判定，证据只能来自本阶段观测：'
+                '在 authorized_actions 与 Run url 同源范围内主动制造每条规则的触发条件并留下观测，oracle 规则执行其 trigger 描述的动作或到达 url_patterns 指定页面，guided 规则到达其描述的页面状态；'
+                '不得为触发规则执行删除、支付等不可逆或与用户目标冲突的操作。rule_refs 与 GUIIssue.rule_refs 只能引用当前 detection_rules 中的 id。'
+                '用户目标路径已完成，且清单中每条规则都已触发或已确认当前页面无法触发后，才返回 finish。')
         decision = await self.model_call(s, Decision, context, image=image)
         self.validate_rule_refs(s, decision.rule_refs)
         obs = self.get(s, s.observation_ref)
