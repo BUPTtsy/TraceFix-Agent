@@ -1,5 +1,13 @@
 import strictFindingAcceptance from '../../../packages/agent/src/tracefix/service/finding_acceptance.schema.json' with {type: 'json'};
 
+export const readiness = {type: 'object', additionalProperties: false,
+  required: ['ready', 'status', 'scope', 'checks'], properties: {
+    ready: {type: 'boolean'}, status: {type: 'string', enum: ['ready', 'not_ready']},
+    scope: {type: 'string', const: 'service_prerequisites'},
+    checks: {type: 'object', additionalProperties: {type: 'object', additionalProperties: false,
+      required: ['ready', 'code'], properties: {ready: {type: 'boolean'}, code: {type: 'string'}}}},
+  }};
+
 export const findingAcceptance = {...strictFindingAcceptance, $id: 'tracefix.finding-acceptance-template/1',
   required: strictFindingAcceptance.required.filter(key => key !== 'run_id')};
 

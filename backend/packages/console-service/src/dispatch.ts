@@ -165,6 +165,11 @@ export function createConsoleService(options: ConsoleOptions = {}) {
   }
 
   function dispatch(operation: string, fields: Data = {}): any {
+    if (operation === 'readiness') {
+      database.db.prepare('SELECT id FROM console_runs LIMIT 1').get();
+      fs.accessSync(dataRoot, fs.constants.R_OK | fs.constants.W_OK);
+      return {ready: true};
+    }
     if (operation === 'tasks') return tasks.tasks(fields.projectId).map(taskView);
     if (operation === 'task') return taskView(tasks.task(fields.id));
     if (operation === 'task.create') return tasks.create(fields.body, fields.key);

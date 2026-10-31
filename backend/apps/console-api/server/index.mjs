@@ -13,6 +13,7 @@ import {DatabaseSync} from 'node:sqlite';
 import {build} from 'esbuild';
 import {createApi, publicError} from './api.mjs';
 import {createExecutor} from './executor.mjs';
+import {createReadiness} from './readiness.mjs';
 
 const dataFile = process.env.BUGBOARD_DATA || path.join(os.tmpdir(), 'tracefix-bugboard-data.json');
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../../../frontend/apps/web/dist');
@@ -317,5 +318,6 @@ for (const record of await bridge('runs')) {
   }
 }
 await executor.recover();
-const server = await createApi({bridge, controller: executor, legacyHandler});
+const server = await createApi({bridge, controller: executor, legacyHandler,
+  readiness: createReadiness({bridge, projectRoot})});
 await server.listen({port: Number(process.env.PORT || 3000), host: process.env.TRACEFIX_CONTROL_HOST || '127.0.0.1'});

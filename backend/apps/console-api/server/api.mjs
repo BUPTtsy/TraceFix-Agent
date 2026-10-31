@@ -28,7 +28,7 @@ export function publicError(error, requestId) {
     ...(error.runId ? {runId: error.runId} : {})}};
 }
 
-export async function createApi({bridge, controller, token, legacyHandler, logger = false}) {
+export async function createApi({bridge, controller, token, legacyHandler, readiness, logger = false}) {
   const app = Fastify({logger, genReqId: () => randomUUID(), bodyLimit: 1600000,
     ajv: {customOptions: {removeAdditional: false, coerceTypes: false, useDefaults: false}}});
   app.addSchema(schemas.findingAcceptance);
@@ -48,6 +48,20 @@ export async function createApi({bridge, controller, token, legacyHandler, logge
   const route = (method, url, schema, handler, preValidation) => app.route({method, url, schema, handler, preValidation});
   const response = (status, success) => ({[status]: success, ...schemas.errors});
   const listQuery = {type: 'object', additionalProperties: false, properties: {projectId: {type: 'string', maxLength: 128}}};
+  route('GET', '/ready', {security: [], summary: '检查服务执行前置条件；不调用模型或启动任务',
+    description: '200 表示服务级本地前置条件满足，503 表示不可用。模型认证/远端可达性及项目专属环境由实际任务验证。',
+    response: {200: schemas.readiness, 503: schemas.readiness}}, async (_request, reply) => {
+    let result;
+    try {result = await readiness?.();} catch {}
+    if (!result || typeof result.ready !== 'boolean' || !result.checks ||
+        !Object.keys(result.checks).length || Object.values(result.checks).some(item => item?.ready !== true)) {
+      result = {...result, ready: false, status: 'not_ready', scope: 'service_prerequisites',
+        checks: result?.checks || {probe: {ready: false, code: 'READINESS_UNAVAILABLE'}}};
+    }
+    reply.header('cache-control', 'no-store');
+    if (!result.ready) reply.code(503).header('retry-after', '5');
+    return result;
+  });
   route('GET', '/api/v1/openapi.json', {hide: true}, async () => app.swagger());
   const repositoryResponse = status => response(status, schemas.genericObject);
   route('GET', '/api/v1/repositories', {response: response(200, {type: 'array', items: schemas.genericObject})},
