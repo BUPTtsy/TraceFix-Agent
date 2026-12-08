@@ -81,3 +81,15 @@ export const outcomeTone = (outcome: string): Tone => outcomeTones[outcome.toUpp
 export const workerTone = (status: string): Tone => workerTones[status.toUpperCase()] || 'neutral';
 export const checkTone = (status: string): Tone => checkTones[status.toLowerCase()] || 'neutral';
 export const publicationTone = (status: string): Tone => publicationTones[status.toLowerCase()] || 'neutral';
+
+// 错误字段转文本：后端部分记录的 error 是 {code, message, retryable} 对象（类型声明为 string），
+// React 直接渲染对象会整页崩溃，所有展示错误的位置统一经过这里。
+export function errorText(value: unknown): string {
+  if (value === null || value === undefined) return '';
+  if (typeof value === 'string') return value;
+  if (typeof value !== 'object') return String(value);
+  const record = value as {message?: unknown; code?: unknown};
+  if (typeof record.message === 'string' && record.message.trim()) return record.message;
+  if (typeof record.code === 'string' && record.code.trim()) return record.code;
+  return JSON.stringify(value);
+}
