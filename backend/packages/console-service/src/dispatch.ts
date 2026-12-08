@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {randomUUID} from 'node:crypto';
 import {DatabaseSync} from 'node:sqlite';
-import {artifactIndex, evidenceClosure, readArtifact, readArtifactBytes} from './artifacts.js';
+import {artifactIndex, evidenceClosure, readArtifact, readArtifactBytes, readEventData} from './artifacts.js';
 import {loadConfig, projectCatalog, repositoryControl, type RepositoryControlOptions} from './config.js';
 import {canContinue, codingBackend, controlProjection, ConsoleDatabase, DataError, timestamp} from './database.js';
 import {RuleDatabase} from './rules.js';
@@ -277,7 +277,7 @@ export function createConsoleService(options: ConsoleOptions = {}) {
         const index = artifactIndex(artifactRoot(record), record.projectId, record.agentRunId);
         for (const [ref, entry] of Object.entries(index).reverse()) {
           if (!entry['用途']?.includes('完整事件数据')) continue;
-          for (const event of JSON.parse(readArtifact(artifactRoot(record), record.projectId, record.agentRunId, ref)))
+          for (const event of readEventData(artifactRoot(record), record.projectId, record.agentRunId, ref))
             database.addEvent(record.id, event);
           break;
         }
