@@ -1,0 +1,325 @@
+/* ==========================================================================
+   助手面板（AgentDock）：模式切换、就绪检查、活动运行、对话与输入区
+   ========================================================================== */
+
+.dock-heading {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  padding: var(--space-4) var(--space-5) var(--space-3);
+}
+
+.dock-mark {
+  display: grid;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  flex-shrink: 0;
+  border-radius: var(--radius-md);
+  background: var(--accent-soft);
+  color: var(--accent-text);
+}
+
+.dock-heading > div {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.dock-heading h2 {
+  margin: 0;
+  font-size: var(--fs-md);
+}
+
+.dock-heading div > span {
+  font-family: var(--font-mono);
+  font-size: var(--fs-xs);
+  color: var(--text-tertiary);
+}
+
+.dock-section {
+  padding: 0 var(--space-5);
+}
+
+.mode-desc {
+  margin: var(--space-2) 0 0;
+  font-size: var(--fs-sm);
+  line-height: var(--lh-snug);
+  color: var(--text-secondary);
+}
+
+/* ---------- 就绪检查 ----------------------------------------------------- */
+
+.readiness {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin: var(--space-3) var(--space-5) 0;
+  padding: var(--space-2) var(--space-3);
+  list-style: none;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--bg-subtle);
+  font-size: var(--fs-sm);
+}
+
+.readiness li {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.readiness li > .icon {
+  margin-top: 3px;
+}
+
+.readiness li > span {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.readiness li.ok {
+  color: var(--text-secondary);
+}
+
+.readiness li.ok > .icon {
+  color: var(--success);
+}
+
+.readiness li.pending {
+  color: var(--text);
+}
+
+.readiness li.pending > .icon {
+  color: var(--warning);
+}
+
+.readiness small {
+  display: block;
+  color: var(--warning);
+}
+
+/* ---------- 活动运行 ----------------------------------------------------- */
+
+.active-run {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  margin: var(--space-3) var(--space-5) 0;
+  padding: var(--space-2) var(--space-2) var(--space-2) var(--space-3);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--bg-surface);
+}
+
+.active-run-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.active-run-copy {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  font-size: var(--fs-sm);
+}
+
+.active-run-copy small {
+  color: var(--text-tertiary);
+}
+
+.dock-footnote {
+  flex-basis: 100%;
+  color: var(--text-tertiary);
+}
+
+.dock-footnote.danger-text {
+  color: var(--danger);
+}
+
+/* ---------- 对话区 ------------------------------------------------------- */
+
+.chat-window {
+  flex: 1;
+  min-height: 120px;
+  overflow: auto;
+  padding: var(--space-4) var(--space-5);
+}
+
+.chat-intro > p {
+  margin-bottom: var(--space-3);
+  font-size: var(--fs-sm);
+  color: var(--text-secondary);
+}
+
+.example-goals {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.example-goal {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-2);
+  width: 100%;
+  padding: var(--space-2) var(--space-3);
+  border: 1px dashed var(--border-strong);
+  border-radius: var(--radius-md);
+  color: var(--text-secondary);
+  font-size: var(--fs-sm);
+  text-align: left;
+  transition: background var(--dur) var(--ease), color var(--dur) var(--ease), border-color var(--dur) var(--ease);
+}
+
+.example-goal > .icon {
+  margin-top: 3px;
+  color: var(--accent);
+}
+
+.example-goal:hover {
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+  color: var(--text);
+}
+
+.chat-message {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin-bottom: var(--space-4);
+}
+
+.chat-message > small {
+  font-weight: var(--fw-medium);
+  color: var(--text-tertiary);
+}
+
+.chat-message p {
+  margin: 0;
+  font-size: var(--fs-base);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.chat-message.user {
+  align-items: flex-end;
+}
+
+.chat-message.user p {
+  max-width: 92%;
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-lg) var(--radius-lg) var(--radius-xs) var(--radius-lg);
+  background: var(--accent-soft);
+}
+
+.thinking-block {
+  margin: var(--space-1) 0;
+  font-size: var(--fs-sm);
+  color: var(--text-tertiary);
+}
+
+.thinking-block summary {
+  cursor: pointer;
+}
+
+.thinking-block pre {
+  max-height: 200px;
+  overflow: auto;
+  margin: var(--space-1) 0 0;
+  padding: var(--space-2);
+  border-radius: var(--radius-sm);
+  background: var(--bg-subtle);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+/* ---------- 输入区 ------------------------------------------------------- */
+
+.run-composer {
+  margin: 0 var(--space-4) var(--space-4);
+  padding: var(--space-2) var(--space-3) var(--space-3);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-lg);
+  background: var(--bg-surface);
+  transition: border-color var(--dur) var(--ease), box-shadow var(--dur) var(--ease);
+}
+
+.run-composer:focus-within {
+  border-color: var(--accent);
+  box-shadow: var(--focus-ring);
+}
+
+.run-composer > label {
+  display: block;
+  font-size: var(--fs-xs);
+  font-weight: var(--fw-medium);
+  color: var(--text-tertiary);
+}
+
+.run-composer textarea {
+  display: block;
+  width: 100%;
+  min-height: 76px;
+  max-height: 220px;
+  padding: var(--space-1) 0;
+  border: 0;
+  background: transparent;
+}
+
+.run-composer textarea:hover,
+.run-composer textarea:focus {
+  border: 0;
+  box-shadow: none;
+}
+
+.composer-reason {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  margin: 0 0 var(--space-2);
+  font-size: var(--fs-xs);
+  color: var(--warning);
+}
+
+.composer-reason > .icon {
+  margin-top: 1px;
+}
+
+.composer-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+}
+
+.composer-hint {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  font-size: var(--fs-xs);
+  color: var(--text-tertiary);
+}
+
+.composer-count {
+  font-variant-numeric: tabular-nums;
+}
+
+/* 窄面板时按钮换到下一行，提示文字不被挤压折行 */
+.composer-footer {
+  flex-wrap: wrap;
+}
+
+.composer-hint {
+  flex: 1 1 180px;
+}
+
+.composer-keys {
+  white-space: nowrap;
+}

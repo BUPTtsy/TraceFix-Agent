@@ -1,0 +1,447 @@
+/* ==========================================================================
+   运行记录页（phase 2-A 负责重写）
+   过渡期：以下为旧 components.css 中运行页相关样式，原样搬入并替换为新令牌。
+   注意：RunList（.run-list / .run-row）同时用于总览页“最近运行”。
+   ========================================================================== */
+
+/* ---------- 运行记录列表 ------------------------------------------------- */
+
+.run-list {
+  display: flex;
+  flex-direction: column;
+}
+
+/* 旧页面的列表放在有内边距的 .card 中，让行通栏显示 */
+.card:not(.flush) > .run-list {
+  margin: 0 calc(-1 * var(--card-pad)) calc(-1 * var(--card-pad));
+}
+
+.run-row {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  width: 100%;
+  padding: var(--space-3) var(--card-pad);
+  border-top: 1px solid var(--border);
+  background: var(--bg-surface);
+  text-align: left;
+  color: inherit;
+  transition: background var(--dur) var(--ease);
+}
+
+.run-row:hover {
+  background: var(--bg-hover);
+}
+
+.run-row.selected {
+  background: var(--accent-soft);
+  box-shadow: inset 3px 0 var(--accent);
+}
+
+.run-symbol {
+  display: grid;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  flex-shrink: 0;
+  border-radius: var(--radius-md);
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  font-size: var(--fs-md);
+  line-height: 1;
+}
+
+.run-symbol.test {
+  background: var(--info-soft);
+  color: var(--info);
+}
+
+.run-copy {
+  flex: 1;
+  min-width: 0;
+}
+
+.run-copy strong {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--fs-base);
+  font-weight: var(--fw-medium);
+  color: var(--text);
+}
+
+.run-copy small {
+  display: block;
+  margin-top: 2px;
+  color: var(--text-tertiary);
+}
+
+.run-state {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: var(--space-1);
+  flex-shrink: 0;
+}
+
+.run-state > small {
+  max-width: 140px;
+  color: var(--text-tertiary);
+  text-align: right;
+  overflow-wrap: anywhere;
+}
+
+/* ---------- 运行详情 ----------------------------------------------------- */
+
+.run-detail dl {
+  display: grid;
+  grid-template-columns: 100px minmax(0, 1fr);
+  gap: var(--space-2) var(--space-3);
+  margin: 0 0 var(--space-4);
+  font-size: var(--fs-sm);
+}
+
+.run-detail dt {
+  color: var(--text-tertiary);
+}
+
+.run-detail dd {
+  margin: 0;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+.detail-block {
+  padding: var(--space-5) 0;
+  border-top: 1px solid var(--border);
+}
+
+.detail-block h3 > span {
+  margin-left: var(--space-2);
+  font-weight: var(--fw-regular);
+}
+
+.knowledge-use {
+  margin-bottom: var(--space-3);
+  padding: var(--space-3);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--bg-surface);
+}
+
+.knowledge-use p {
+  margin: var(--space-2) 0;
+  font-size: var(--fs-sm);
+  color: var(--text-secondary);
+}
+
+.knowledge-use > strong {
+  font-size: var(--fs-sm);
+}
+
+.knowledge-use dl {
+  display: grid;
+  grid-template-columns: 110px minmax(0, 1fr);
+  gap: var(--space-1) var(--space-3);
+  margin: 0 0 var(--space-2);
+  font-size: var(--fs-sm);
+}
+
+.knowledge-use dt {
+  color: var(--text-tertiary);
+}
+
+.knowledge-use dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.source-links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  font-size: var(--fs-xs);
+}
+
+.source-links a {
+  color: var(--accent-text);
+}
+
+.artifact-links {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.artifact-links a {
+  display: flex;
+  justify-content: space-between;
+  gap: var(--space-3);
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-subtle);
+  font-size: var(--fs-sm);
+  font-weight: var(--fw-medium);
+}
+
+.artifact-links a:hover {
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+}
+
+.artifact-links a > span {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.artifact-links small {
+  flex-shrink: 0;
+  color: var(--text-tertiary);
+  white-space: nowrap;
+}
+
+.repair-summary {
+  white-space: pre-wrap;
+}
+
+.patch-diff {
+  margin-top: var(--space-3);
+}
+
+/* ---------- Worker 执行面板 ---------------------------------------------- */
+
+.worker-panel-heading {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--space-4);
+  margin-bottom: var(--space-4);
+}
+
+.worker-panel-heading p {
+  margin: 0;
+  font-size: var(--fs-sm);
+  color: var(--text-tertiary);
+}
+
+.worker-panel-heading > strong {
+  white-space: nowrap;
+  color: var(--accent-text);
+  font-variant-numeric: tabular-nums;
+}
+
+.worker-group + .worker-group {
+  margin-top: var(--space-5);
+}
+
+.worker-group h4 {
+  color: var(--text-tertiary);
+}
+
+.worker-list {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+  gap: var(--space-3);
+}
+
+.worker-card {
+  min-width: 0;
+  padding: var(--space-3);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--bg-surface);
+}
+
+.worker-card.active {
+  box-shadow: inset 3px 0 var(--accent);
+}
+
+.worker-card.history {
+  opacity: 0.88;
+}
+
+.worker-card-heading,
+.worker-role,
+.worker-card-meta,
+.worker-card-footer {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+}
+
+.worker-card-heading {
+  justify-content: space-between;
+  gap: var(--space-2);
+}
+
+.worker-role {
+  gap: var(--space-2);
+}
+
+.worker-role strong,
+.worker-role small,
+.worker-card-meta span,
+.worker-card-footer span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.worker-role small {
+  color: var(--text-tertiary);
+  font-family: var(--font-mono);
+}
+
+.worker-dot {
+  width: 8px;
+  height: 8px;
+  flex: 0 0 auto;
+  border-radius: var(--radius-pill);
+  background: var(--info);
+}
+
+.worker-dot.success { background: var(--success); }
+.worker-dot.warning { background: var(--warning); }
+.worker-dot.failure { background: var(--danger); }
+
+.worker-card-meta,
+.worker-card-footer {
+  gap: var(--space-2);
+  margin-top: var(--space-2);
+  overflow: hidden;
+  font-size: var(--fs-xs);
+  color: var(--text-tertiary);
+}
+
+.worker-goal,
+.worker-summary {
+  margin: var(--space-2) 0 0;
+  font-size: var(--fs-sm);
+  overflow-wrap: anywhere;
+}
+
+.worker-summary {
+  padding-top: var(--space-2);
+  border-top: 1px solid var(--border);
+  color: var(--text-secondary);
+}
+
+.worker-summary.failure-text {
+  color: var(--danger);
+}
+
+/* ---------- 继续执行、轨迹与派生 Run ------------------------------------- */
+
+.continuation-detail form,
+.derive-run-form {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  margin-bottom: var(--space-5);
+}
+
+.continuation-detail form > label,
+.derive-run-form > label {
+  font-size: var(--fs-sm);
+  font-weight: var(--fw-medium);
+}
+
+.continuation-detail textarea {
+  width: 100%;
+  min-height: 100px;
+}
+
+.continuation-detail form button {
+  align-self: flex-start;
+}
+
+.continuation-detail > details {
+  margin-bottom: var(--space-5);
+}
+
+.continuation-detail > details > summary,
+.task-trace summary {
+  cursor: pointer;
+  padding: 2px 0;
+  font-size: var(--fs-sm);
+  font-weight: var(--fw-medium);
+  overflow-wrap: anywhere;
+}
+
+.task-trace {
+  max-height: 480px;
+  overflow: auto;
+}
+
+.task-trace .log-view {
+  margin-top: var(--space-2);
+  max-height: 260px;
+}
+
+.derive-run-form {
+  padding-top: var(--space-4);
+  border-top: 1px solid var(--border);
+}
+
+.derive-run-form fieldset {
+  margin: 0;
+  padding: var(--space-3);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+}
+
+.derive-run-form legend {
+  padding: 0 var(--space-2);
+  font-size: var(--fs-sm);
+  color: var(--text-tertiary);
+}
+
+.derive-rule-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.derive-rule-list label {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-2);
+  font-size: var(--fs-sm);
+  cursor: pointer;
+}
+
+.derive-rule-list span {
+  display: flex;
+  flex-direction: column;
+}
+
+.derive-rule-list small {
+  color: var(--text-tertiary);
+}
+
+/* 窄容器：隐藏模式图标块，缩窄右侧状态列 */
+@container page (max-width: 560px) {
+  .run-symbol {
+    display: none;
+  }
+
+  .run-row {
+    gap: var(--space-2);
+  }
+
+  .run-state > small {
+    max-width: 100px;
+  }
+
+  .run-detail dl,
+  .knowledge-use dl {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .worker-panel-heading {
+    flex-direction: column;
+    gap: var(--space-2);
+  }
+}

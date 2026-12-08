@@ -1,0 +1,69 @@
+/* ==========================================================================
+   总览页：上手流程、指标行、当前项目卡与最近运行
+   ========================================================================== */
+
+.onboarding .stepper {
+  margin-top: calc(-1 * var(--space-2));
+}
+
+/* 全部完成后折叠成一行 */
+.onboarding-done {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-3) var(--card-pad);
+  font-size: var(--fs-sm);
+  font-weight: var(--fw-medium);
+}
+
+.onboarding-done > .icon {
+  color: var(--success);
+}
+
+.onboarding-done > button {
+  margin-left: auto;
+}
+
+/* 当前项目卡 + 最近运行：容器足够宽时左右并排 */
+.overview-split {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 0 var(--card-gap);
+  align-items: start;
+}
+
+.project-summary .kv {
+  margin-bottom: var(--space-4);
+}
+
+.project-issue {
+  margin-bottom: var(--space-4);
+}
+
+.recent-runs .empty-state {
+  padding: var(--space-7) var(--space-5);
+}
+
+@container page (min-width: 940px) {
+  .overview-split {
+    grid-template-columns: minmax(300px, 0.9fr) minmax(0, 1.6fr);
+  }
+}
+
+@container page (max-width: 520px) {
+  .step {
+    grid-template-columns: 28px minmax(0, 1fr);
+  }
+
+  .step-action {
+    grid-column: 2;
+  }
+
+  .stat {
+    padding: var(--space-3);
+  }
+
+  .stat-value {
+    font-size: var(--fs-xl);
+  }
+}

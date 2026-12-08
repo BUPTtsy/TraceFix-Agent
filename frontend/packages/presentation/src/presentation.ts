@@ -52,3 +52,32 @@ const publications: Record<string, string> = {
   disabled: '未启用发布', skipped: '已跳过', pending: '等待发布',
 };
 export const publicationLabel = (status: string) => publications[status] || status;
+
+// ---------- 语气映射：各页统一按语义着色（badge / alert / status-dot 的修饰类） ----------
+export type Tone = 'success' | 'warning' | 'danger' | 'info' | 'neutral';
+// 仍在进行中的运行状态：总览“运行中”指标与助手就绪检查共用。
+export const activeRunStatuses = ['running', 'paused', 'waiting_input', 'waiting_approval', 'stopping'];
+export const isActiveRunStatus = (status: string) => activeRunStatuses.includes(status.toLowerCase());
+const statusTones: Record<string, Tone> = {
+  running: 'info', paused: 'warning', waiting_input: 'warning', waiting_approval: 'warning', stopping: 'warning',
+  completed: 'success', failed: 'danger', abnormal: 'danger', blocked: 'danger',
+  cancelled: 'neutral', stopped: 'neutral', superseded: 'neutral', idle: 'neutral',
+};
+const outcomeTones: Record<string, Tone> = {
+  FIX_VERIFIED: 'success', NO_BUG_FOUND: 'success', BUG_CONFIRMED: 'warning', INCONCLUSIVE: 'neutral',
+  LOOP_DETECTED: 'danger', REPAIR_EXHAUSTED: 'danger', POLICY_BLOCKED: 'danger', INFRA_FAILURE: 'danger',
+};
+const workerTones: Record<string, Tone> = {
+  CREATED: 'neutral', QUEUED: 'warning', RUNNING: 'info', RETRYING: 'warning', SUCCEEDED: 'success',
+  PARTIAL: 'warning', FAILED: 'danger', CANCELLED: 'danger', EXPIRED: 'danger',
+};
+const checkTones: Record<string, Tone> = {pass: 'success', fail: 'danger', error: 'danger', inconclusive: 'warning'};
+const publicationTones: Record<string, Tone> = {
+  published: 'success', succeeded: 'success', local: 'info', pending: 'warning',
+  failed: 'danger', rejected: 'danger', disabled: 'neutral', skipped: 'neutral',
+};
+export const statusTone = (status: string): Tone => statusTones[status.toLowerCase()] || 'neutral';
+export const outcomeTone = (outcome: string): Tone => outcomeTones[outcome.toUpperCase()] || 'neutral';
+export const workerTone = (status: string): Tone => workerTones[status.toUpperCase()] || 'neutral';
+export const checkTone = (status: string): Tone => checkTones[status.toLowerCase()] || 'neutral';
+export const publicationTone = (status: string): Tone => publicationTones[status.toLowerCase()] || 'neutral';

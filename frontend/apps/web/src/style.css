@@ -1,16 +1,21 @@
 /* ==========================================================================
-   TraceFix Web · 样式入口
-   按层组织，顺序即优先级：
-     1. tokens      设计令牌（色彩 / 字体 / 间距 / 圆角 / 阴影 / 层级 / 动效）
-     2. base        reset、排版、表单控件、按钮、焦点与滚动条
-     3. layout      应用外壳、侧栏、顶栏、页头、页脚、助手面板骨架
-     4. components  卡片、徽章、提示、列表、详情、编辑器、规则表等
-     5. responsive  四个断点与动效降级
-   新增样式请放进对应分层文件，不要写回这里。
+   TraceFix Web · 样式入口（只做 @import，顺序即优先级）
+     1. tokens      设计令牌
+     2. base        reset、排版、表单控件
+     3. layout      应用外壳：侧栏、顶栏、页头、助手骨架
+     4. components  通用组件词汇（card / badge / alert / field / stepper …）
+     5. pages/*     各页面专属样式
+     6. responsive  断点重排与动效降级
    ========================================================================== */
 
 @import './styles/tokens.css';
 @import './styles/base.css';
 @import './styles/layout.css';
 @import './styles/components.css';
+@import './styles/pages/overview.css';
+@import './styles/pages/agent.css';
+@import './styles/pages/runs.css';
+@import './styles/pages/projects.css';
+@import './styles/pages/repository.css';
+@import './styles/pages/rules.css';
 @import './styles/responsive.css';

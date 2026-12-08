@@ -5,6 +5,10 @@
   "type": "module",
   "exports": {
     ".": "./src/presentation.ts",
+    "./icons": "./src/icons.tsx",
     "./*": "./src/*.ts"
+  },
+  "peerDependencies": {
+    "react": "19.0.0"
   }
 }

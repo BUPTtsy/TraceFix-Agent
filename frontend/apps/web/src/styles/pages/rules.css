@@ -1,0 +1,208 @@
+/* ==========================================================================
+   统一规则管理页（phase 2-B 负责重写）
+   过渡期：以下为旧 components.css 中规则表样式，原样搬入并替换为新令牌。
+   注意：.rule-metrics 同时被仓库规则页（RepositoryRulesPage）使用。
+   ========================================================================== */
+
+.rule-table {
+  min-width: 0;
+}
+
+.rule-row {
+  display: grid;
+  grid-template-columns:
+    minmax(180px, 1.7fr) minmax(100px, 1fr) minmax(90px, 0.8fr)
+    minmax(120px, 1fr) 76px;
+  align-items: center;
+  gap: var(--space-4);
+  width: 100%;
+  padding: var(--space-3);
+  border-top: 1px solid var(--border);
+  background: var(--bg-surface);
+  text-align: left;
+  color: inherit;
+}
+
+.rule-row:not(.rule-head):hover {
+  background: var(--bg-hover);
+}
+
+.rule-row.selected {
+  background: var(--accent-soft);
+  box-shadow: inset 3px 0 var(--accent);
+}
+
+.rule-row span {
+  min-width: 0;
+}
+
+.rule-row strong,
+.rule-row b,
+.rule-row small {
+  display: block;
+  overflow-wrap: anywhere;
+}
+
+.rule-row strong {
+  font-size: var(--fs-sm);
+  font-weight: var(--fw-semibold);
+}
+
+.rule-row b {
+  font-size: var(--fs-sm);
+  font-weight: var(--fw-medium);
+}
+
+.rule-row small {
+  margin-top: 2px;
+  color: var(--text-tertiary);
+}
+
+.rule-head {
+  border: 0;
+  border-radius: var(--radius-sm) var(--radius-sm) 0 0;
+  background: var(--bg-subtle);
+  padding: var(--space-2) var(--space-3);
+  font-size: var(--fs-xs);
+  font-weight: var(--fw-medium);
+  color: var(--text-tertiary);
+}
+
+.severity-blocker { color: var(--sev-blocker) !important; }
+.severity-critical { color: var(--sev-critical) !important; }
+.severity-major { color: var(--sev-major) !important; }
+.severity-minor { color: var(--sev-minor) !important; }
+
+.rule-json {
+  min-height: 140px;
+  font-family: var(--font-mono);
+  font-size: var(--fs-xs);
+  white-space: pre;
+}
+
+.rule-metrics {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: var(--space-2);
+  margin-bottom: var(--space-4);
+}
+
+.rule-metrics span {
+  padding: var(--space-3);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--bg-subtle);
+  font-size: var(--fs-sm);
+  color: var(--text-tertiary);
+}
+
+.rule-metrics b {
+  display: block;
+  margin-top: var(--space-1);
+  font-size: var(--fs-xl);
+  font-weight: var(--fw-semibold);
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
+}
+
+.version-list > div {
+  display: grid;
+  grid-template-columns: 52px minmax(0, 1fr) auto;
+  align-items: baseline;
+  gap: var(--space-3);
+  padding: var(--space-2) 0;
+  border-top: 1px solid var(--border);
+  font-size: var(--fs-sm);
+}
+
+.version-list small,
+.finding-list small {
+  color: var(--text-tertiary);
+}
+
+.rule-prompt {
+  margin-bottom: var(--space-4);
+  padding: var(--space-3);
+  border: 1px solid var(--accent-border);
+  border-radius: var(--radius-md);
+  background: var(--accent-soft);
+  font-size: var(--fs-sm);
+}
+
+.rule-prompt > b {
+  display: block;
+  font-size: var(--fs-xs);
+  color: var(--accent-text);
+}
+
+.rule-prompt pre {
+  margin: var(--space-2) 0 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.rule-prompt code {
+  display: block;
+  max-height: 220px;
+  overflow: auto;
+  margin-top: var(--space-2);
+  padding: var(--space-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface);
+  color: var(--text-secondary);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.finding-list {
+  font-size: var(--fs-sm);
+}
+
+.finding-list > b {
+  display: block;
+  margin-bottom: var(--space-2);
+  font-size: var(--fs-xs);
+  color: var(--text-tertiary);
+}
+
+.finding-list > div {
+  display: flex;
+  justify-content: space-between;
+  gap: var(--space-3);
+  padding: var(--space-2) 0;
+  border-top: 1px solid var(--border);
+}
+
+.finding-list > div > span,
+.finding-list small {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+/* 窄容器：规则表横向滚动，容器自身裁剪，页面不产生横向滚动条 */
+@container page (max-width: 720px) {
+  .rule-table {
+    overflow: auto;
+  }
+
+  .rule-row {
+    min-width: 670px;
+  }
+
+  .rule-head {
+    display: none;
+  }
+
+  .rule-metrics {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .version-list > div {
+    grid-template-columns: 44px minmax(0, 1fr);
+  }
+
+  .version-list small {
+    grid-column: 2;
+  }
+}
