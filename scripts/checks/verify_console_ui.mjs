@@ -16,7 +16,7 @@ try {
   await page.getByRole('heading', {name: /Agent Runs/}).waitFor();
   assert.equal(await page.getByLabel('Agent 对话面板').count(), 1);
   await page.getByLabel('新的运行目标', {exact: true}).fill('浏览器验收：验证失败启动记录 ' + title);
-  await page.getByRole('button', {name: '启动 Run ↑'}).click();
+  await page.getByRole('button', {name: '启动修复'}).click();
   await page.locator('.run-row').filter({hasText: title}).click();
   await page.locator('.log-view').filter({hasText: 'TRACEFIX_DATABASE_URL'}).waitFor();
   await page.setViewportSize({width: 390, height: 844});

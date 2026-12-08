@@ -100,7 +100,7 @@ try {
   });
   await page.getByLabel('新的运行目标', {exact: true}).fill('验证远程仓库配置与规则传递');
   const taskResponse = page.waitForResponse(item => item.url().endsWith('/api/v1/tasks') && item.request().method() === 'POST');
-  await page.getByRole('button', {name: '启动 Run ↑', exact: true}).click();
+  await page.getByRole('button', {name: '启动修复', exact: true}).click();
   await taskResponse;
   assert.equal(taskPayload.projectId, projectId);
   assert.equal(taskPayload.execution.executionMode, 'batch');

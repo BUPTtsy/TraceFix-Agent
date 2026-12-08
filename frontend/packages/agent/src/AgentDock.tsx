@@ -171,6 +171,8 @@ function ChatWindow({conversation, service, busy, streaming, onExample}: {conver
 }
 
 interface ComposerProps {service: Service; goal: string; busy: boolean; disabled: boolean; reason: string; onGoal: (goal: string) => void; onSubmit: (event: FormEvent) => void}
+// 提交按钮按模式写明动作，避免用户不清楚点下去是测试还是修复。
+const submitLabels: Record<Service, string> = {repair: '启动修复', test: '启动测试', chat: '发送 ↑'};
 
 function Composer({service, goal, busy, disabled, reason, onGoal, onSubmit}: ComposerProps) {
   const chat = !isRunMode(service), limit = chat ? CHAT_MESSAGE_MAX : RUN_GOAL_MAX;
@@ -182,7 +184,7 @@ function Composer({service, goal, busy, disabled, reason, onGoal, onSubmit}: Com
     {reason && <p className="composer-reason"><Icon name="info" size={14}/>{reason}</p>}
     <div className="composer-footer">
       <span id="run-goal-hint" className="composer-hint"><span className="composer-count">{goal.length} / {limit}</span><span className="composer-keys"><kbd>Enter</kbd> 发送 · <kbd>Shift</kbd>+<kbd>Enter</kbd> 换行</span></span>
-      <button className="primary" disabled={disabled}>{busy ? '处理中…' : chat ? '发送 ↑' : '启动 Run ↑'}</button>
+      <button className="primary" disabled={disabled}>{busy ? '处理中…' : submitLabels[service]}</button>
     </div>
   </form>;
 }
