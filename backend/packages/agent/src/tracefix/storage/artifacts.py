@@ -33,6 +33,25 @@ def redact(value):
     return value
 
 
+# 事件 payload 中单个字符串的上限：完整错误/输出已另存为证据（error_ref 等）或保存在 RunState，
+# 事件只需摘要；否则单条错误详情可达数 MiB，使"完整事件数据"膨胀到控制台无法读取。
+MAX_EVENT_STRING_CHARS = 256 * 1024
+EVENT_TRUNCATION_MARKER = '…[事件内联内容已截断，原长度 {length} 字符]'
+
+
+def bound_event_payload(value):
+    """递归截断事件 payload 中的超长字符串，其余结构原样保留。"""
+    if isinstance(value, str):
+        if len(value) <= MAX_EVENT_STRING_CHARS:
+            return value
+        return value[:MAX_EVENT_STRING_CHARS] + EVENT_TRUNCATION_MARKER.format(length=len(value))
+    if isinstance(value, dict):
+        return {key: bound_event_payload(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [bound_event_payload(item) for item in value]
+    return value
+
+
 class Artifacts:
     def __init__(self, root: Path, notify=None):
         self.root = root.resolve()

@@ -9,7 +9,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from tracefix.runtime.contracts import RunState, digest, new_id
-from tracefix.storage.artifacts import redact
+from tracefix.storage.artifacts import bound_event_payload, redact
 from tracefix.tools.effects import (operation_epoch, operation_resources,
                                      reconciliation_result, recovery_identity, resource_fence_conflicts)
 
@@ -56,7 +56,7 @@ class MemoryStore:
             es = self.events.setdefault(state.run_id, [])
             event = dict(run_id=state.run_id, seq=len(es)+1, scope_id=state.scope_id,
                          phase=str(state.phase), type=kind, revision=state.revision, at=time.time(),
-                         payload=redact(payload or {}))
+                         payload=bound_event_payload(redact(payload or {})))
             es.append(event)
             return event
 
@@ -266,7 +266,7 @@ class PostgresStore(MemoryStore):
             self.conn.execute("SELECT id FROM runs WHERE id=%s FOR UPDATE", (state.run_id,))
             seq = self.conn.execute("SELECT COALESCE(MAX(seq),0)+1 AS n FROM events WHERE run_id=%s", (state.run_id,)).fetchone()["n"]
             e = dict(run_id=state.run_id, seq=seq, scope_id=state.scope_id, phase=str(state.phase),
-                     type=kind, revision=state.revision, at=time.time(), payload=payload or {})
+                     type=kind, revision=state.revision, at=time.time(), payload=bound_event_payload(payload or {}))
             raw = json.dumps(redact(e), ensure_ascii=False, default=str)
             self.conn.execute("INSERT INTO events VALUES (%s,%s,%s::jsonb)", (state.run_id, seq, raw))
             return json.loads(raw)
