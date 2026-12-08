@@ -1,51 +1,274 @@
 /* ==========================================================================
-   统一规则管理页（phase 2-B 负责重写）
-   过渡期：以下为旧 components.css 中规则表样式，原样搬入并替换为新令牌。
-   注意：.rule-metrics 同时被仓库规则页（RepositoryRulesPage）使用。
+   规则：仓库规则配置页（勾选）+ 统一规则管理页（目录 / 编辑器 / 版本与质量）
    ========================================================================== */
 
-.rule-table {
+/* ======================= 仓库规则配置（#repository-rules） ================= */
+
+.page-repository-rules > .alert {
+  margin-bottom: var(--card-gap);
+}
+
+.rule-stats {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+.stat-value small {
+  font-size: var(--fs-md);
+  font-weight: var(--fw-regular);
+  color: var(--text-tertiary);
+}
+
+.repository-rules .toolbar > .muted {
+  flex: 1 1 auto;
+}
+
+.repository-rules > .alert {
+  margin-top: var(--space-3);
+}
+
+.rule-option-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  overflow: hidden;
+}
+
+.rule-option-list > li + li {
+  border-top: 1px solid var(--border);
+}
+
+/* 行：复选框 | 名称与 ID | 徽章；下方一行说明能否勾选 */
+.rule-option {
+  display: grid;
+  grid-template-columns: 16px minmax(0, 1fr) auto;
+  grid-template-areas:
+    'check main meta'
+    'check reason meta';
+  gap: 2px var(--space-3);
+  align-items: start;
+  padding: var(--space-3) var(--space-4);
+  cursor: pointer;
+  transition: background var(--dur) var(--ease);
+}
+
+.rule-option:hover {
+  background: var(--bg-subtle);
+}
+
+.rule-option.checked {
+  box-shadow: inset 3px 0 var(--accent);
+}
+
+.rule-option.locked {
+  cursor: not-allowed;
+}
+
+.rule-option.locked .rule-option-main strong {
+  color: var(--text-secondary);
+}
+
+.rule-option > input {
+  grid-area: check;
+  margin-top: 3px;
+}
+
+.rule-option-main {
+  grid-area: main;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 2px var(--space-2);
   min-width: 0;
 }
 
-.rule-row {
-  display: grid;
-  grid-template-columns:
-    minmax(180px, 1.7fr) minmax(100px, 1fr) minmax(90px, 0.8fr)
-    minmax(120px, 1fr) 76px;
-  align-items: center;
-  gap: var(--space-4);
-  width: 100%;
-  padding: var(--space-3);
-  border-top: 1px solid var(--border);
-  background: var(--bg-surface);
-  text-align: left;
-  color: inherit;
+.rule-option-main strong {
+  font-size: var(--fs-base);
+  font-weight: var(--fw-medium);
+  overflow-wrap: anywhere;
 }
 
-.rule-row:not(.rule-head):hover {
+.rule-option-main small {
+  color: var(--text-tertiary);
+  overflow-wrap: anywhere;
+}
+
+.rule-option-meta {
+  grid-area: meta;
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: var(--space-1);
+}
+
+.rule-option-reason {
+  grid-area: reason;
+  font-size: var(--fs-xs);
+  color: var(--text-tertiary);
+}
+
+.rule-option-reason.warn {
+  color: var(--warning);
+}
+
+.rule-option-empty {
+  padding: var(--space-4) 0;
+  text-align: center;
+}
+
+/* 保存条左侧：是否有未保存的更改 */
+.rules-save-state {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  font-size: var(--fs-sm);
+  color: var(--text-tertiary);
+}
+
+.rules-save-state.dirty {
+  color: var(--warning);
+  font-weight: var(--fw-medium);
+}
+
+@container page (max-width: 640px) {
+  /* 窄屏三项指标仍并排，只隐藏说明以压缩高度 */
+  .rule-stats .stat {
+    padding: var(--space-3);
+  }
+
+  .rule-stats .stat-value {
+    font-size: var(--fs-xl);
+  }
+
+  .rule-stats .stat-note {
+    display: none;
+  }
+
+  .rule-option {
+    grid-template-columns: 16px minmax(0, 1fr);
+    grid-template-areas:
+      'check main'
+      'check meta'
+      'check reason';
+    row-gap: var(--space-1);
+  }
+
+  .rule-option-meta {
+    justify-content: flex-start;
+  }
+}
+
+/* ======================= 统一规则管理（#rules） ============================ */
+
+/* 默认上下堆叠；页面容器足够宽时目录与编辑器并排（助手面板展开时容器较窄，自动堆叠） */
+.rules-workspace {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 0 var(--card-gap);
+  align-items: start;
+}
+
+@container page (min-width: 1000px) {
+  .rules-workspace.has-editor {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1.15fr);
+  }
+
+  /* 编辑列独立滚动并吸附在顶栏下方，长目录滚动时编辑器保持可见 */
+  .rules-workspace.has-editor .rules-editor-column {
+    position: sticky;
+    top: calc(var(--topbar-h) + var(--space-4));
+    max-height: calc(100dvh - var(--topbar-h) - var(--space-7));
+    overflow-y: auto;
+    border-radius: var(--radius-lg);
+  }
+}
+
+.rules-editor-column {
+  min-width: 0;
+  /* 自动滚动到编辑器时避开 sticky 顶栏 */
+  scroll-margin-top: calc(var(--topbar-h) + var(--space-4));
+}
+
+/* ---------- 规则目录 ----------------------------------------------------- */
+
+.rules-library {
+  container-type: inline-size;
+  container-name: rule-library;
+}
+
+.rules-library .card-body > .alert {
+  margin-bottom: var(--space-3);
+}
+
+.rules-library .toolbar select {
+  flex: 0 0 auto;
+}
+
+.rule-table {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  overflow: hidden;
+}
+
+.rule-head,
+.rule-row {
+  display: grid;
+  grid-template-columns: minmax(0, 2.2fr) minmax(0, 1fr) minmax(0, 1fr) minmax(0, 1.2fr) 72px;
+  align-items: center;
+  gap: var(--space-3);
+  padding: var(--space-3) var(--space-4);
+}
+
+.rule-head {
+  padding-top: var(--space-2);
+  padding-bottom: var(--space-2);
+  background: var(--bg-subtle);
+  font-size: var(--fs-xs);
+  font-weight: var(--fw-medium);
+  color: var(--text-tertiary);
+}
+
+.rule-row {
+  width: 100%;
+  border-top: 1px solid var(--border);
+  color: inherit;
+  text-align: left;
+  transition: background var(--dur) var(--ease);
+}
+
+.rule-row:hover:not(:disabled) {
   background: var(--bg-hover);
 }
 
-.rule-row.selected {
+.rule-row.selected,
+.rule-row.selected:hover:not(:disabled) {
   background: var(--accent-soft);
   box-shadow: inset 3px 0 var(--accent);
 }
 
-.rule-row span {
+.rule-row:focus-visible {
+  border-radius: 0;
+  box-shadow: inset var(--focus-ring);
+}
+
+.rule-row > span {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
   min-width: 0;
 }
 
-.rule-row strong,
-.rule-row b,
-.rule-row small {
-  display: block;
+.rule-cell-main strong {
+  font-size: var(--fs-base);
+  font-weight: var(--fw-medium);
   overflow-wrap: anywhere;
 }
 
-.rule-row strong {
-  font-size: var(--fs-sm);
-  font-weight: var(--fw-semibold);
+.rule-pin {
+  margin-left: var(--space-2);
+  vertical-align: 1px;
 }
 
 .rule-row b {
@@ -54,119 +277,225 @@
 }
 
 .rule-row small {
-  margin-top: 2px;
-  color: var(--text-tertiary);
-}
-
-.rule-head {
-  border: 0;
-  border-radius: var(--radius-sm) var(--radius-sm) 0 0;
-  background: var(--bg-subtle);
-  padding: var(--space-2) var(--space-3);
   font-size: var(--fs-xs);
-  font-weight: var(--fw-medium);
   color: var(--text-tertiary);
+  overflow-wrap: anywhere;
 }
 
-.severity-blocker { color: var(--sev-blocker) !important; }
-.severity-critical { color: var(--sev-critical) !important; }
-.severity-major { color: var(--sev-major) !important; }
-.severity-minor { color: var(--sev-minor) !important; }
+/* 目录变窄（并排或手机）：名称 + 状态一行，其余属性折到第二行 */
+@container rule-library (max-width: 680px) {
+  .rule-head {
+    display: none;
+  }
+
+  .rule-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-start;
+    gap: var(--space-1) var(--space-3);
+  }
+
+  .rule-row::after {
+    content: '';
+    order: 2;
+    flex-basis: 100%;
+    height: 0;
+  }
+
+  .rule-cell-main {
+    flex: 1 1 0;
+  }
+
+  .rule-cell-status {
+    order: 1;
+  }
+
+  .rule-row > .rule-cell-type,
+  .rule-row > .rule-cell-severity,
+  .rule-row > .rule-cell-version {
+    order: 3;
+    flex-direction: row;
+    align-items: center;
+    gap: var(--space-2);
+  }
+}
+
+/* ---------- 规则编辑器 --------------------------------------------------- */
+
+.rule-fields {
+  margin: 0;
+  padding: 0;
+  border: 0;
+  min-width: 0;
+}
+
+.rule-editor > form > .alert {
+  margin-bottom: var(--space-3);
+}
+
+.rule-editor h2 .badge {
+  margin-left: var(--space-1);
+  vertical-align: 1px;
+}
 
 .rule-json {
-  min-height: 140px;
+  min-height: 160px;
   font-family: var(--font-mono);
   font-size: var(--fs-xs);
+  line-height: var(--lh-relaxed);
   white-space: pre;
 }
 
-.rule-metrics {
+.rule-fields > .alert {
+  margin-top: var(--space-3);
+}
+
+.rule-editor .form-footer > .muted {
+  flex: 1 1 220px;
+  min-width: 0;
+}
+
+.rule-status-line {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  margin-bottom: var(--space-3);
+  font-size: var(--fs-sm);
+  color: var(--text-secondary);
+}
+
+/* 状态流转说明：草稿 → 发布 → 停用 / 归档 → 删除 */
+.rule-status-flow {
+  display: grid;
+  gap: var(--space-1);
+  margin: 0 0 var(--space-4);
+  padding: var(--space-3);
+  border-radius: var(--radius-md);
+  background: var(--bg-subtle);
+  font-size: var(--fs-sm);
+}
+
+.rule-status-flow > div {
+  display: grid;
+  grid-template-columns: 40px minmax(0, 1fr);
+  gap: var(--space-2);
+}
+
+.rule-status-flow dt {
+  font-weight: var(--fw-medium);
+  color: var(--text);
+}
+
+.rule-status-flow dd {
+  margin: 0;
+  color: var(--text-secondary);
+}
+
+.rule-status-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: var(--space-3);
+}
+
+.rule-status-actions > .text-button.danger {
+  margin-left: auto;
+}
+
+/* ---------- 版本与质量 --------------------------------------------------- */
+
+.rule-quality {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: var(--space-2);
   margin-bottom: var(--space-4);
 }
 
-.rule-metrics span {
+.rule-quality .stat {
   padding: var(--space-3);
-  border: 1px solid var(--border);
-  border-radius: var(--radius-md);
   background: var(--bg-subtle);
-  font-size: var(--fs-sm);
-  color: var(--text-tertiary);
 }
 
-.rule-metrics b {
-  display: block;
-  margin-top: var(--space-1);
+.rule-quality .stat-value {
   font-size: var(--fs-xl);
-  font-weight: var(--fw-semibold);
-  color: var(--text);
-  font-variant-numeric: tabular-nums;
-}
-
-.version-list > div {
-  display: grid;
-  grid-template-columns: 52px minmax(0, 1fr) auto;
-  align-items: baseline;
-  gap: var(--space-3);
-  padding: var(--space-2) 0;
-  border-top: 1px solid var(--border);
-  font-size: var(--fs-sm);
-}
-
-.version-list small,
-.finding-list small {
-  color: var(--text-tertiary);
 }
 
 .rule-prompt {
   margin-bottom: var(--space-4);
-  padding: var(--space-3);
+  padding: var(--space-3) var(--space-4);
   border: 1px solid var(--accent-border);
   border-radius: var(--radius-md);
   background: var(--accent-soft);
-  font-size: var(--fs-sm);
 }
 
-.rule-prompt > b {
-  display: block;
-  font-size: var(--fs-xs);
+.rule-prompt > h3 {
+  margin-bottom: 2px;
+  font-size: var(--fs-sm);
   color: var(--accent-text);
 }
 
-.rule-prompt pre {
-  margin: var(--space-2) 0 0;
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
+.rule-prompt > .muted {
+  margin-bottom: var(--space-2);
+  font-size: var(--fs-xs);
 }
 
-.rule-prompt code {
+.rule-prompt > h4 {
+  margin: var(--space-3) 0 var(--space-1);
+  font-size: var(--fs-xs);
+  color: var(--text-secondary);
+}
+
+.rule-prompt > pre,
+.rule-prompt > code {
   display: block;
-  max-height: 220px;
+  margin: 0;
+  max-height: 240px;
   overflow: auto;
-  margin-top: var(--space-2);
-  padding: var(--space-2);
+  padding: var(--space-2) var(--space-3);
   border: 1px solid var(--border);
   border-radius: var(--radius-sm);
   background: var(--bg-surface);
-  color: var(--text-secondary);
+  font-family: var(--font-mono);
+  font-size: var(--fs-xs);
+  line-height: var(--lh-relaxed);
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
 
+.rule-prompt > code {
+  color: var(--text-secondary);
+}
+
+.rule-history-block h3 {
+  margin: var(--space-4) 0 var(--space-1);
+  font-size: var(--fs-sm);
+  color: var(--text-secondary);
+}
+
+.version-list,
 .finding-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
   font-size: var(--fs-sm);
 }
 
-.finding-list > b {
-  display: block;
-  margin-bottom: var(--space-2);
-  font-size: var(--fs-xs);
-  color: var(--text-tertiary);
+.version-list > li {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: baseline;
+  gap: var(--space-3);
+  padding: var(--space-2) 0;
+  border-top: 1px solid var(--border);
 }
 
-.finding-list > div {
+.version-note {
+  overflow-wrap: anywhere;
+}
+
+.finding-list > li {
   display: flex;
   justify-content: space-between;
   gap: var(--space-3);
@@ -174,35 +503,39 @@
   border-top: 1px solid var(--border);
 }
 
-.finding-list > div > span,
+.version-list small,
 .finding-list small {
+  min-width: 0;
+  color: var(--text-tertiary);
+  overflow-wrap: anywhere;
+}
+
+.finding-list > li > span {
   min-width: 0;
   overflow-wrap: anywhere;
 }
 
-/* 窄容器：规则表横向滚动，容器自身裁剪，页面不产生横向滚动条 */
-@container page (max-width: 720px) {
-  .rule-table {
-    overflow: auto;
-  }
-
-  .rule-row {
-    min-width: 670px;
-  }
-
-  .rule-head {
+@container page (max-width: 560px) {
+  .rule-quality .stat-note {
     display: none;
   }
 
-  .rule-metrics {
-    grid-template-columns: minmax(0, 1fr);
-  }
-
-  .version-list > div {
-    grid-template-columns: 44px minmax(0, 1fr);
+  .version-list > li {
+    grid-template-columns: auto minmax(0, 1fr);
   }
 
   .version-list small {
     grid-column: 2;
+  }
+
+  .finding-list > li {
+    flex-direction: column;
+    gap: 2px;
+  }
+}
+
+@container rule-library (max-width: 680px) {
+  .rule-head + [role='listitem'] > .rule-row {
+    border-top: 0;
   }
 }

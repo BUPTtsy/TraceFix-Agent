@@ -1,9 +1,11 @@
 /* ==========================================================================
-   仓库注册 / 仓库规则页（phase 2-B 负责重写）
-   过渡期：以下为旧 components.css 中编辑器表单样式，原样搬入并替换为新令牌。
-   注意：.editor-fields / .form-grid / .editor-footer / .knowledge-toggle
-   同时被统一规则页（RulesPage）使用。
+   仓库注册 / 编辑：分组表单（① 代码来源 ② 测试与访问范围 ③ 命令 ④ 交付与安全）
    ========================================================================== */
+
+/* 表单不铺满超宽容器，保持舒适的行长 */
+.repository-editor {
+  max-width: 960px;
+}
 
 .repository-fields {
   margin: 0;
@@ -12,94 +14,100 @@
   min-width: 0;
 }
 
+/* 分组标题前的步骤编号 */
+.form-step {
+  display: inline-grid;
+  place-items: center;
+  width: 22px;
+  height: 22px;
+  margin-right: var(--space-2);
+  border-radius: var(--radius-pill);
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  font-size: var(--fs-xs);
+  font-weight: var(--fw-semibold);
+  vertical-align: 1px;
+}
+
+.repository-editor .form-section > p {
+  padding-left: 30px;
+}
+
+/* 字段说明里的示例代码与命令清单 */
+.field-hint code {
+  font-size: 11px;
+}
+
+.field-hint > span {
+  display: block;
+}
+
+.field-hint > .command-guide {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
+  gap: var(--space-1) var(--space-4);
+  margin-top: var(--space-2);
+}
+
+.command-guide > span {
+  display: flex;
+  align-items: baseline;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.command-guide code {
+  flex-shrink: 0;
+  min-width: 56px;
+  text-align: center;
+}
+
+.mono-input {
+  font-family: var(--font-mono);
+  font-size: var(--fs-sm);
+}
+
 .repository-commands {
-  min-height: 20rem;
+  min-height: 18rem;
   font-family: var(--font-mono);
   font-size: var(--fs-xs);
+  line-height: var(--lh-relaxed);
   tab-size: 2;
 }
 
-.editor-fields > label,
-.form-grid > label {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  margin-bottom: var(--space-4);
-  font-size: var(--fs-sm);
-  font-weight: var(--fw-medium);
-  color: var(--text);
+/* 项目 ID 重复提示：紧贴在 ID 字段下方（位于“默认分支或 ref”之前，不打断其后的 Tab 顺序） */
+.field > .notice {
+  margin: var(--space-1) 0 0;
 }
 
-.editor-fields input,
-.editor-fields select,
-.editor-fields textarea {
-  font-weight: var(--fw-regular);
-}
-
-.form-grid {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 0 var(--space-4);
-}
-
-.editor-footer {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  flex-wrap: wrap;
-  gap: var(--space-3);
-  margin-bottom: var(--space-3);
-}
-
-.editor-footer > .muted {
-  flex: 1;
-  min-width: 0;
-}
-
-.knowledge-toggle {
-  display: flex;
-  align-items: center;
-  gap: var(--space-2);
-  font-size: var(--fs-sm);
-  color: var(--text-secondary);
-  cursor: pointer;
-}
-
-.editor-fields > .knowledge-toggle,
-.repository-fields > label.knowledge-toggle {
-  flex-direction: row;
-  margin-bottom: var(--space-3);
-}
-
-.repository-rule-list {
+.checkbox-stack {
   display: grid;
   gap: var(--space-2);
 }
 
-.repository-rule-list .knowledge-toggle {
-  align-items: flex-start;
-  padding: var(--space-3);
-  border: 1px solid var(--border);
-  border-radius: var(--radius-md);
+.repository-fields > .alert {
+  margin-top: var(--space-4);
 }
 
-.repository-rule-list span {
+.repository-editor .form-footer > .muted {
+  flex: 1 1 240px;
   min-width: 0;
-  overflow-wrap: anywhere;
 }
 
-.repository-rule-list strong {
-  color: var(--text);
+.repository-editor > .alert {
+  margin-bottom: var(--space-3);
 }
 
-.repository-rule-list small {
-  display: block;
-  margin-top: 2px;
-  color: var(--text-tertiary);
+.repository-retry {
+  margin-top: var(--space-3);
 }
 
-@container page (max-width: 720px) {
-  .form-grid {
-    grid-template-columns: minmax(0, 1fr);
+@container page (max-width: 560px) {
+  .repository-editor .form-section > p {
+    padding-left: 0;
+  }
+
+  .repository-editor .form-footer > .primary {
+    flex: 1 1 auto;
   }
 }
