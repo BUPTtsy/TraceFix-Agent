@@ -21,7 +21,7 @@ function SummaryChips({summary, executed, missing}: {summary: CheckSummary; exec
   ];
   if (missing > 0) chips.push(['未执行', missing, 'warning']);
   return <div className="check-summary">
-    <span className="check-summary-total">已执行 <strong>{executed}</strong> / {summary.total} 项</span>
+    <span className="check-summary-total"><strong>{`已执行 ${executed} / ${summary.total}`}</strong> 项</span>
     <span className="row">{chips.map(([label, count, tone]) => <span key={label} className={'badge ' + (count > 0 ? tone : 'neutral')}>{label} {count}</span>)}</span>
   </div>;
 }
