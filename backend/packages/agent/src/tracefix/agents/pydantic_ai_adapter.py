@@ -38,15 +38,54 @@ class PydanticAIAdapterError(ModelError):
 
 
 @dataclass
+class _ReceiptRoutes:
+    internal_name: str
+    original: dict = field(default_factory=dict)
+
+    def restore_part(self, part, *, audit=True):
+        if getattr(part, 'tool_name', None) != self.internal_name:
+            return
+        call_id = part.tool_call_id
+        wire_name, function = self.original[call_id]
+        part.tool_name = (function.get('name') or wire_name) if audit else wire_name
+        if part.part_kind == 'tool-call':
+            arguments = function.get('arguments')
+            part.args = (copy.deepcopy(arguments) if audit or isinstance(arguments, str)
+                         else json.dumps(arguments, ensure_ascii=False))
+        return call_id
+
+    def restore(self, messages, *, audit=True):
+        if not self.original:
+            return
+        calls, returns = set(), set()
+        for message in messages:
+            for part in getattr(message, 'parts', ()):
+                call_id = self.restore_part(part, audit=audit)
+                if call_id is not None and part.part_kind == 'tool-call':
+                    calls.add(call_id)
+                elif call_id is not None and part.part_kind == 'tool-return':
+                    returns.add(call_id)
+        if audit:
+            return
+        for call_id in calls & returns:
+            del self.original[call_id]
+        if self.original:
+            raise ValueError('工具调用或回执未还原：' + ', '.join(self.original))
+
+
+@dataclass
 class _RunTrace:
     messages: list = field(default_factory=list)
     tool_calls: list = field(default_factory=list)
     retry_context: list = field(default_factory=list)
     context: Any = None
+    routes: _ReceiptRoutes | None = None
 
     def observe(self, context):
         self.context = context
         self.messages = copy.deepcopy(getattr(context, 'messages', self.messages))
+        if self.routes:
+            self.routes.restore(self.messages)
         snapshot = {'retry': getattr(context, 'retry', 0),
                     'retries': copy.deepcopy(getattr(context, 'retries', {})),
                     'tool_call_id': getattr(context, 'tool_call_id', None),
@@ -74,12 +113,36 @@ class _RunTrace:
                      'retry_context': self.retry_context, **details}))
 
 
-def _correction_hooks(boundary, tool_library, tools):
+def _route_calls(boundary, response, routes):
+    from pydantic_ai.messages import ToolCallPart
+    from tracefix.model.tool_correction import EMPTY_ARGUMENTS
+
+    parts = {part.tool_call_id: part for part in response.parts if part.part_kind == 'tool-call'}
+    for call_id, part in parts.items():
+        part.tool_name = boundary.call_names[call_id]
+    if not boundary.rejections and list(parts) == list(boundary.call_names):
+        return
+    missing = boundary.rejections.keys() - parts.keys()
+    for call in boundary.last_body['choices'][0]['message']['tool_calls']:
+        call_id = call['id']
+        if call_id not in boundary.rejections:
+            continue
+        routes.original[call_id] = (boundary.call_names[call_id], call['function'])
+        if call_id in missing:
+            parts[call_id] = ToolCallPart(tool_name=routes.internal_name, tool_call_id=call_id)
+        parts[call_id].tool_name, parts[call_id].args = routes.internal_name, EMPTY_ARGUMENTS
+    if missing or list(parts) != list(boundary.call_names):
+        response.parts = [part for part in response.parts if part.part_kind != 'tool-call']
+        response.parts.extend(parts[call_id] for call_id in boundary.call_names)
+
+
+def _correction_hooks(boundary, tool_library, tools, trace):
     from pydantic_ai.capabilities import Hooks
+    from tracefix.model.tool_correction import REJECTION_PREFIX
 
     hooks = Hooks()
-    internal_name = 'rejected_' + boundary.logical_id
-    original = {}
+    internal_name = REJECTION_PREFIX + boundary.logical_id
+    trace.routes = _ReceiptRoutes(internal_name)
 
     async def receipt(run_context):
         return await boundary.rejection_content(run_context.tool_call_id)
@@ -89,28 +152,14 @@ def _correction_hooks(boundary, tool_library, tools):
 
     @hooks.on.after_model_request
     async def route_calls(ctx, *, request_context, response):
-        for part in response.parts:
-            if part.part_kind != 'tool-call':
-                continue
-            call_id = part.tool_call_id
-            part.tool_name = boundary.call_names[call_id]
-            if call_id in boundary.rejections:
-                original[call_id] = (part.tool_name, part.args if isinstance(part.args, str) else '{}')
-                part.tool_name, part.args = internal_name, '{}'
+        _route_calls(boundary, response, trace.routes)
         return response
 
     @hooks.on.before_model_request
     async def restore_history(ctx, request_context):
         parameters = request_context.model_request_parameters
         parameters.function_tools = [tool for tool in parameters.function_tools if tool.name != internal_name]
-        if original:
-            for message in request_context.messages[-2:]:
-                for part in message.parts:
-                    if getattr(part, 'tool_name', None) == internal_name:
-                        part.tool_name, arguments = original[part.tool_call_id]
-                        if part.part_kind == 'tool-call':
-                            part.args = arguments
-            original.clear()
+        trace.routes.restore(request_context.messages, audit=False)
         return request_context
 
     return hooks
@@ -519,6 +568,9 @@ class PydanticAIAdapter:
             try:
                 async for event in events:
                     snapshot = trace.observe(run_context)
+                    if trace.routes and trace.routes.original:
+                        event = copy.deepcopy(event)
+                        trace.routes.restore_part(getattr(event, 'part', None))
                     part = getattr(event, 'part', None)
                     payload = {**snapshot, 'event': event,
                                'event_kind': getattr(event, 'event_kind', type(event).__name__),
@@ -589,7 +641,7 @@ class PydanticAIAdapter:
             if boundary is not None:
                 boundary.completed.update({call_id: (entry['identity'], entry['result'])
                                            for call_id, entry in completed_results.items()})
-                agent_options['capabilities'] = [_correction_hooks(boundary, tool_library, runtime_tools)]
+                agent_options['capabilities'] = [_correction_hooks(boundary, tool_library, runtime_tools, trace)]
             agent = library.Agent(model, output_type=output_type, instructions=agent_instructions,
                                   tools=runtime_tools, retries=self.output_retries, **agent_options)
             if (validate_output is not None or submission_spec is not None

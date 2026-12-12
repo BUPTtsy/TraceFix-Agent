@@ -13,7 +13,8 @@ from tracefix.model.contracts import ModelError, ModelOutputError
 from tracefix.model.history import ModelProtocol
 from tracefix.model.prompts import serialize_request, system_instructions
 from tracefix.model.streaming import CompletionStream
-from tracefix.model.tool_correction import check_call, classify_calls, correction_limit, rejection
+from tracefix.model.tool_correction import (EMPTY_ARGUMENTS, MISSING_TOOL_NAME, check_call,
+                                            classify_calls, correction_limit, missing_name)
 
 
 async def resolve(value):
@@ -164,7 +165,10 @@ class RequestBoundary:
             if 'text/event-stream' not in response.headers.get('content-type', '').lower():
                 raise await self.fail('stream_incomplete', '模型流 Content-Type 无效',
                                      status='UNKNOWN_OPERATION')
-            stream = AuditedStream(response.stream, response, self)
+            stream = AuditedStream(response.stream, copy.copy(response), self, provider_frames=True)
+            response.headers = copy.deepcopy(response.headers)
+            response.headers.pop('content-encoding', None)
+            response.headers.pop('content-length', None)
             response.stream = stream
             self.active_stream = stream
         else:
@@ -175,14 +179,7 @@ class RequestBoundary:
                 body = {'raw_text': response.text}
             await self.finish_response(response, body, validate=response.is_success)
             if response.is_success and self.rejections:
-                calls = body['choices'][0]['message'].get('tool_calls') or []
-                if any(not isinstance(call['function'].get('arguments'), str)
-                       or call['function']['name'] == '<missing>' for call in calls):
-                    normalized = copy.deepcopy(body)
-                    for call in normalized['choices'][0]['message']['tool_calls']:
-                        if not isinstance(call['function'].get('arguments'), str):
-                            call['function']['arguments'] = '{}'
-                    response._content = json.dumps(normalized).encode()
+                self.normalize_response(response, body)
             if not response.is_success:
                 category = ('authentication' if response.status_code in {401, 403}
                             else 'rate_limit' if response.status_code == 429
@@ -190,6 +187,18 @@ class RequestBoundary:
                             else 'http_error')
                 raise await self.fail(category, f'模型请求失败：HTTP {response.status_code}',
                                      http_status=response.status_code)
+
+    @staticmethod
+    def normalize_response(response, body):
+        normalized = copy.deepcopy(body)
+        for call in normalized['choices'][0]['message']['tool_calls']:
+            function = call['function']
+            if missing_name(function):
+                function['name'] = MISSING_TOOL_NAME
+            if not isinstance(function.get('arguments'), str):
+                function['arguments'] = EMPTY_ARGUMENTS
+        if normalized != body:
+            response._content = json.dumps(normalized).encode()
 
     async def finish_response(self, response, body, *, complete=True, validate=True):
         self.last_body = body
@@ -210,8 +219,20 @@ class RequestBoundary:
             'billing_status': 'known' if isinstance(usage, dict) and usage in self.raw_usage else 'unknown',
             'logical_exchange_id': self.logical_id, 'attempt': self.request_count,
             'tool_round': self.tool_round, 'messages': copy.deepcopy(self.last_history)})
-        if complete and validate:
-            await self.validate_response(body)
+        if not complete or not validate:
+            return
+        calls = await self.validate_response(body)
+        if not calls:
+            return
+        outputs, mixed, runtime = await self.prepare_calls(calls)
+        for call in calls:
+            try:
+                receipt = check_call(self, call, outputs, mixed)
+            except ValueError as error:
+                raise await self.fail('tool_protocol', str(error), error) from error
+            if receipt:
+                await self.record_rejection(call, receipt)
+        await self.finish_calls(runtime)
 
     async def validate_response(self, body):
         self.call_names, self.rejections = {}, {}
@@ -232,14 +253,14 @@ class RequestBoundary:
         if calls:
             if choice.get('finish_reason') != 'tool_calls' or not isinstance(calls, list):
                 raise await self.fail('tool_protocol', '工具响应缺少成功终止原因或调用数组')
-            await self.validate_calls(calls)
+            return calls
         elif choice.get('finish_reason') != 'stop' or message.get('refusal'):
             raise await self.fail('incomplete_output', '模型响应未正常结束',
                                   finish_reason=choice.get('finish_reason'))
         elif self.schema is str and not (message.get('content') or '').strip():
             raise await self.fail('output_validation', '对话模型未返回正文')
 
-    async def validate_calls(self, calls):
+    async def prepare_calls(self, calls):
         try:
             self.call_names, outputs, mixed = classify_calls(self, calls)
         except ValueError as error:
@@ -248,20 +269,18 @@ class RequestBoundary:
         if runtime and self.tool_round >= self.gateway.max_tool_rounds:
             raise await self.fail('tool_protocol', '模型工具轮次已达到上限',
                                   reason='max_tool_rounds', max_tool_rounds=self.gateway.max_tool_rounds)
-        for call in calls:
-            call_id = call['id']
-            try:
-                receipt = (rejection(self.call_names[call_id], 'submission_batch',
-                           '结构化提交必须单独成一个批次', '请仅发送一个结构化提交。')
-                           if mixed else check_call(self, call, outputs))
-            except ValueError as error:
-                raise await self.fail('tool_protocol', str(error), error)
-            if receipt:
-                self.rejections[call_id] = receipt
-                record = {'tool_call_id': call_id, 'tool_name': receipt['name'], 'arguments': {},
-                          'reused': False, 'error': receipt['error'], 'result': receipt}
-                self.tool_records.append(record)
-                await self.callback('emit', 'tool.error', record)
+        return outputs, mixed, runtime
+
+    async def record_rejection(self, call, receipt):
+        call_id = call['id']
+        self.rejections[call_id] = receipt
+        record = {'tool_call_id': call_id, 'tool_name': receipt['name'],
+                  'arguments': copy.deepcopy(call['function'].get('arguments')),
+                  'reused': False, 'error': receipt['error'], 'result': receipt}
+        self.tool_records.append(record)
+        await self.callback('emit', 'tool.error', record)
+
+    async def finish_calls(self, runtime):
         self.correction_round = self.correction_round + 1 if self.rejections else 0
         if self.correction_round > self.correction_limit:
             raise await self.fail('tool_protocol', '连续工具纠错次数已超过上限',
@@ -320,22 +339,53 @@ class RequestBoundary:
 
 
 class AuditedStream(httpx.AsyncByteStream):
-    def __init__(self, source, response, boundary):
+    def __init__(self, source, response, boundary, *, provider_frames=False):
         self.source, self.response, self.boundary = source, response, boundary
         self.iterator = source.__aiter__()
         self.deltas = []
-        self.completion = CompletionStream(on_delta=self.deltas.append)
+        self.frames = [] if provider_frames else None
+        self.deferred = set()
+        self.completion = CompletionStream(on_delta=self.deltas.append,
+                                           on_frame=self.provider_frame if provider_frames else None)
         self.content_decoder = None
         self.finished = False
         self.closed = False
         self.failure = None
 
+    def provider_frame(self, chunk):
+        for choice in chunk['choices']:
+            delta = choice['delta']
+            fragments = delta.get('tool_calls') or []
+            for fragment in fragments:
+                index = fragment['index']
+                if missing_name(self.completion.tool_calls[index]['function']):
+                    self.deferred.add(index)
+            if self.deferred and fragments:
+                delta['tool_calls'] = [part for part in fragments if part['index'] not in self.deferred]
+            if self.deferred and choice.get('finish_reason'):
+                delta['tool_calls'] = (delta.get('tool_calls') or []) + list(self.deferred_calls())
+        self.frames.append(b'data: ' + json.dumps(chunk).encode() + b'\n\n')
+
+    def deferred_calls(self):
+        for index in sorted(self.deferred):
+            call = copy.deepcopy(self.completion.tool_calls[index])
+            if missing_name(call['function']):
+                call['function']['name'] = MISSING_TOOL_NAME
+            yield dict(call, index=index)
+        self.deferred.clear()
+
     async def __aiter__(self):
         try:
             async for chunk in self.iterator:
                 await self.feed(self.decoder().decode(chunk))
-                yield chunk
+                if self.frames is None:
+                    yield chunk
+                elif self.frames:
+                    yield b''.join(self.frames)
+                    self.frames.clear()
             await self.finalize()
+            if self.frames is not None:
+                yield b''.join(self.frames) + b'data: [DONE]\n\n'
         except asyncio.CancelledError as error:
             self.failure = error
             await self.boundary.finish_response(self.response, self.completion.result(),

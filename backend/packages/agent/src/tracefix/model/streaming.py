@@ -10,8 +10,9 @@ class StreamProtocolError(ValueError):
 
 class CompletionStream:
     # 将 SSE 增量合并为完整响应，正文与 reasoning 分通道转发。
-    def __init__(self, on_delta=None):
+    def __init__(self, on_delta=None, on_frame=None):
         self.on_delta = on_delta
+        self.on_frame = on_frame
         self.message = {'role': 'assistant', 'content': None}
         self.tool_calls = {}
         self.metadata = {}
@@ -138,3 +139,5 @@ class CompletionStream:
                 if self.finish_reason is not None and finish_reason != self.finish_reason:
                     raise StreamProtocolError('流包含冲突的 finish_reason')
                 self.finish_reason = finish_reason
+        if self.on_frame:
+            self.on_frame(chunk)

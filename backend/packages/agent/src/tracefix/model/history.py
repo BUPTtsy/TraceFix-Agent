@@ -3,6 +3,7 @@ import copy
 import json
 from pydantic_core import to_json
 from tracefix.model.prompts import serialize_request
+from tracefix.model.tool_correction import is_rejection
 from tracefix.runtime.contracts import digest
 from tracefix.tools.core import ToolRegistry, ToolSpec, model_tool_name
 from tracefix.tools.browser import browser_action, native_browser_tools
@@ -15,15 +16,7 @@ def _history_batch(calls, results, registry, phase, restored):
     for result in results:
         if not isinstance(result, dict) or result.get('role') != 'tool':
             break
-        content = result.get('content')
-        if not isinstance(content, str) or not content.lstrip().startswith('{') or 'ToolCallRejected' not in content:
-            continue
-        try:
-            receipt = json.loads(content)
-        except ValueError as error:
-            raise ValueError('无效工具拒绝回执：' + str(result.get('tool_call_id'))) from error
-        if (isinstance(receipt, dict) and receipt.get('is_error') is True and receipt.get('executed') is False
-                and isinstance(receipt.get('error'), dict) and receipt['error'].get('type') == 'ToolCallRejected'):
+        if is_rejection(result.get('content')):
             call_id = result.get('tool_call_id')
             if not isinstance(call_id, str):
                 raise ValueError('拒绝回执缺少工具调用 ID')
