@@ -277,6 +277,9 @@ class HarnessFeedback(ArtifactIdentity):
     source_manifest: str
     verification_ref: str
     summary: str
+    # 反馈来源：验证失败、重复提交已失败候选、无进展纠偏；failure_ref 指向已清洗、已裁剪的结构化失败摘要。
+    reason: Literal['verification_failed', 'duplicate_candidate', 'strategy_correction'] = 'verification_failed'
+    failure_ref: str | None = None
 
 
 class HarnessEvent(Contract):

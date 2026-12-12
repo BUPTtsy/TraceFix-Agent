@@ -1222,12 +1222,7 @@ class Engine:
         if error_count >= self.LOOP_ERROR_LIMIT:
             signals.append({'kind': 'error_repeated', 'signature': s.last_error_signature,
                             'count': error_count})
-        grace = any(
-            entry.get('status') == 'continued' and not entry.get('progress')
-            and s.loop_no_progress_steps - entry.get('evidence', {}).get('no_progress_steps', 0)
-                < self.LOOP_RECOVERY_GRACE_STEPS
-            for entry in s.recovery_episodes
-        )
+        grace = any(self._recovery_grace(s, entry) for entry in s.recovery_episodes)
         if s.loop_no_progress_steps >= self.LOOP_NO_PROGRESS_LIMIT and not grace:
             signals.append({'kind': 'no_progress', 'steps': s.loop_no_progress_steps})
         warnings = []
@@ -1246,6 +1241,15 @@ class Engine:
         if s.loop_no_progress_steps == self.LOOP_NO_PROGRESS_WARNING:
             warnings.append({'kind': 'no_progress', 'steps': s.loop_no_progress_steps})
         return fingerprint, warnings, signals
+
+    def _recovery_grace(self, s, entry):
+        if entry.get('status') != 'continued' or entry.get('progress'):
+            return False
+        # Harness 纠偏开启的新调用需等候选得到一次裁决（验证失败/重复回放/通过），期间不按步数耗尽宽限。
+        if entry.get('harness_correction') == 'awaiting_verdict':
+            return True
+        return (s.loop_no_progress_steps - entry.get('evidence', {}).get('no_progress_steps', 0)
+                < self.LOOP_RECOVERY_GRACE_STEPS)
 
     async def _recovery_action(self, s, decision):
         if decision.action.value == 'await_child':
@@ -2628,7 +2632,7 @@ class Engine:
                                     and value.get('passed') is not True for value in validations)
             if overall in {'FAILED', 'INCONCLUSIVE'} or validation_failed:
                 if s.harness_job_id and s.harness_stage != 'final_acceptance':
-                    self.harness.failed_feedback(self, s)
+                    s = self.harness.failed_feedback(self, s)
                 return self.output(self.changed(s, phase=Phase.DIAGNOSE,
                     error='修复后的检查套件未通过，参见逐项检查证据'), 'prelude')
             return await self.complete_verification(s)
@@ -2882,6 +2886,10 @@ class Engine:
         s = self.changed(s, phase=Phase.VERIFY, patch_hash=r['patch_hash'], validation_index=0, replay_index=0)
         if s.harness_job_id:
             self.harness.bind_candidate(self, s)
+            # 与本 Job 已失败候选完全相同的补丁不再完整重验，直接回放缓存失败结果。
+            replayed = self.harness.replay_failed_candidate(self, s)
+            if replayed is not None:
+                return replayed
         return self.output(s, 'prelude')
 
     async def verify(self, s, _):
@@ -2899,6 +2907,8 @@ class Engine:
             ['static', 'unit', 'build', 'health', 'original', 'regression'] + ['behavior'] * len(spec.behavior_scenarios))
         kind = kinds[s.validation_index]
         scenario = spec.behavior_scenarios[s.validation_index - 6] if kind == 'behavior' else None
+        # VERIFY 断言检查结果进入 evidence_refs，失败证据可被引用并回传编码 agent。
+        check_ref = None
         if command_mode:
             from tracefix.runtime.command_tests import verification_result
             result = await verification_result(self, s, kind)
@@ -2918,13 +2928,15 @@ class Engine:
                     s = self.changed(s, replay_index=step_index + 1)
                     result, ref = self.check(s, [], scenario=scenario, scenario_step=step_index,
                                              business_failure=exc)
-                    s = self.changed(s, behavior_check_refs=s.behavior_check_refs + [ref])
+                    s = self.changed(s, behavior_check_refs=s.behavior_check_refs + [ref],
+                                     evidence_refs=list(dict.fromkeys(s.evidence_refs + [ref])))
                 else:
                     s = self.changed(s, observation_ref=ref, replay_index=step_index + 1)
                 if result is None and step.assertions:
                     # 在下一动作覆盖页面状态前取证，才能区分每次转移与刷新后的持久化结果。
                     result, ref = self.check(s, step.assertions, scenario=scenario, scenario_step=step_index)
-                    s = self.changed(s, behavior_check_refs=s.behavior_check_refs + [ref])
+                    s = self.changed(s, behavior_check_refs=s.behavior_check_refs + [ref],
+                                     evidence_refs=list(dict.fromkeys(s.evidence_refs + [ref])))
                 if (result is None or result['passed']) and step_index < len(scenario.steps):
                     return self.output(s, 'prelude')
             checkpoints = [self.get(s, ref) for ref in s.behavior_check_refs]
@@ -2947,11 +2959,11 @@ class Engine:
                 try:
                     ref = await self.act(s, plan[s.replay_index-1], frozen=True)
                 except ActionBusinessFailure as exc:
-                    result, _ = self.check(s, [], kind=kind, business_failure=exc)
+                    result, check_ref = self.check(s, [], kind=kind, business_failure=exc)
                 else:
                     return self.output(self.changed(s, observation_ref=ref, replay_index=s.replay_index+1), 'prelude')
             else:
-                result, _ = self.check(s, spec.assertions if kind == 'original' else spec.regression_assertions, kind=kind)
+                result, check_ref = self.check(s, spec.assertions if kind == 'original' else spec.regression_assertions, kind=kind)
         else:
             async def run():
                 if kind == 'health':
@@ -2974,11 +2986,12 @@ class Engine:
             scenario_id=scenario.id if scenario else None, scenario_hash=digest(scenario) if scenario else None,
             replay_plan_hash=binding['plan_hash'])
         ref = self.put(s, validation.model_dump(), name=validation_name+'验证记录')
-        s = self.changed(s, validation_refs=s.validation_refs+[ref], replay_index=0)
+        s = self.changed(s, validation_refs=s.validation_refs+[ref], replay_index=0,
+                         evidence_refs=list(dict.fromkeys(s.evidence_refs + ([check_ref] if check_ref else []))))
         if not validation.passed:
             self.event(s, 'gate.decided', {'validation': kind, 'passed': False})
             if s.harness_job_id and s.harness_stage != 'final_acceptance':
-                self.harness.failed_feedback(self, s)
+                s = self.harness.failed_feedback(self, s)
                 return self.output(self.changed(s, phase=Phase.DIAGNOSE,
                     harness_stage='coding'), 'harness_code')
             if not s.check_plan_ref:
