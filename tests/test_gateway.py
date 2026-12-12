@@ -153,24 +153,27 @@ async def test_browser_tools_remain_serial_when_extra_tools_are_offered(offline_
     assert ('agent.delegate', 'worker-1') in executed
 
 
-async def test_additional_tool_batch_is_validated_before_execution(offline_gateway):
+async def test_additional_tool_batch_only_executes_valid_calls(offline_gateway):
     bad = _delegate_arguments()
     del bad['constraints']
     requests, remaining = offline_gateway([_provider_response(None, calls=[
         _delegate_tool_call('valid', _delegate_arguments('valid')),
-        _delegate_tool_call('bad', bad)], finish='tool_calls')])
+        _delegate_tool_call('bad', bad)], finish='tool_calls'),
+        _provider_response(json.dumps({'role': 'button', 'name': 'Save'}))])
     executed = []
 
     async def execute(*args):
         executed.append(args)
+        return {'status': 'queued'}
 
-    with pytest.raises(ModelOutputError) as raised:
-        await Gateway(key='ci', additional_tools=Gateway.delegation_tools()).generate(
-            Locator, {}, tool_executor=execute)
-    assert raised.value.category == 'tool_protocol'
-    assert executed == []
-    assert len(requests) == 1 and remaining == []
-    assert raised.value.details['retryable'] is False
+    result = await Gateway(key='ci', additional_tools=Gateway.delegation_tools()).generate(
+        Locator, {}, tool_executor=execute)
+    assert result.value == Locator(role='button', name='Save')
+    assert executed == [('agent.delegate', _delegate_arguments('valid'), 'valid')]
+    assert len(requests) == 2 and remaining == []
+    rejected = requests[1]['messages'][-1]
+    assert rejected['tool_call_id'] == 'bad' and json.loads(rejected['content'])['is_error'] is True
+    assert 'constraints' in rejected['content']
 
 
 def test_gateway_default_output_and_tool_round_limits():

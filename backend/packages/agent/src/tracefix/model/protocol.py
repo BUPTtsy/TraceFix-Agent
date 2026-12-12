@@ -13,6 +13,7 @@ from tracefix.model.contracts import ModelError, ModelOutputError
 from tracefix.model.history import ModelProtocol
 from tracefix.model.prompts import serialize_request, system_instructions
 from tracefix.model.streaming import CompletionStream
+from tracefix.model.tool_correction import check_call, classify_calls, correction_limit, rejection
 
 
 async def resolve(value):
@@ -54,6 +55,9 @@ class RequestBoundary:
         self.exchange = None
         self.requests, self.responses, self.tool_records = [], [], []
         self.completed = {}
+        self.correction_limit = correction_limit()
+        self.correction_round = 0
+        self.call_names, self.rejections = {}, {}
         self.result_refs = copy.deepcopy(options.get('tool_result_refs') or {})
         self.usage = {}
         self.raw_usage = []
@@ -170,6 +174,15 @@ class RequestBoundary:
             except ValueError:
                 body = {'raw_text': response.text}
             await self.finish_response(response, body, validate=response.is_success)
+            if response.is_success and self.rejections:
+                calls = body['choices'][0]['message'].get('tool_calls') or []
+                if any(not isinstance(call['function'].get('arguments'), str)
+                       or call['function']['name'] == '<missing>' for call in calls):
+                    normalized = copy.deepcopy(body)
+                    for call in normalized['choices'][0]['message']['tool_calls']:
+                        if not isinstance(call['function'].get('arguments'), str):
+                            call['function']['arguments'] = '{}'
+                    response._content = json.dumps(normalized).encode()
             if not response.is_success:
                 category = ('authentication' if response.status_code in {401, 403}
                             else 'rate_limit' if response.status_code == 429
@@ -198,55 +211,79 @@ class RequestBoundary:
             'logical_exchange_id': self.logical_id, 'attempt': self.request_count,
             'tool_round': self.tool_round, 'messages': copy.deepcopy(self.last_history)})
         if complete and validate:
-            if not isinstance(body, dict):
-                raise await self.fail('malformed_response', '模型响应必须为对象')
-            choices = body.get('choices')
-            if not isinstance(choices, list) or len(choices) != 1:
-                raise await self.fail('malformed_response', '模型响应必须包含一个完整 choice')
-            choice = choices[0]
-            if not isinstance(choice, dict):
-                raise await self.fail('malformed_response', '模型 choice 必须为对象')
-            message = choice.get('message')
-            if not isinstance(message, dict):
-                raise await self.fail('malformed_response', '模型响应缺少完整消息')
-            if message.get('content') is not None and not isinstance(message['content'], str):
-                raise await self.fail('malformed_response', '模型消息正文必须为字符串')
-            calls = message.get('tool_calls')
-            if calls:
-                if choice.get('finish_reason') != 'tool_calls':
-                    raise await self.fail('tool_protocol', '工具响应缺少成功终止原因')
-                output_names = set(self.options.get('framework_output_tool_names') or ())
-                output_calls = [call for call in calls
-                                if isinstance(call, dict)
-                                and isinstance(call.get('function'), dict)
-                                and call['function'].get('name') in output_names]
-                runtime_calls = [call for call in calls if call not in output_calls]
-                if not isinstance(calls, list) or any(
-                        not isinstance(call, dict) or call.get('type') != 'function'
-                        or not isinstance(call.get('id'), str) or not call['id'].strip()
-                        or not isinstance(call.get('function'), dict)
-                        or not isinstance(call['function'].get('arguments'), str)
-                        for call in calls) or len({call['id'] for call in calls}) != len(calls):
-                    raise await self.fail('tool_protocol', '工具调用 ID 或参数格式无效')
-                if output_calls and runtime_calls:
-                    raise await self.fail('tool_protocol', '结构化输出不能与运行时工具混合')
-                if len(output_calls) > 1:
-                    raise await self.fail('tool_protocol', '结构化提交必须独占一个批次')
-                if runtime_calls:
-                    if self.tool_round >= self.gateway.max_tool_rounds:
-                        raise await self.fail('tool_protocol', '模型工具轮次已达到上限',
-                                              reason='max_tool_rounds', max_tool_rounds=self.gateway.max_tool_rounds)
-                    try:
-                        self.registry.validate_batch(runtime_calls, self.phase, self.completed,
-                                                     wire_names=True)
-                    except (ValueError, TypeError) as error:
-                        raise await self.fail('tool_protocol', str(error), error)
-                    self.tool_round += 1
-            elif choice.get('finish_reason') != 'stop' or message.get('refusal'):
-                raise await self.fail('incomplete_output', '模型响应未正常结束',
-                                     finish_reason=choice.get('finish_reason'))
-            elif self.schema is str and not (message.get('content') or '').strip():
-                raise await self.fail('output_validation', '对话模型未返回正文')
+            await self.validate_response(body)
+
+    async def validate_response(self, body):
+        self.call_names, self.rejections = {}, {}
+        if not isinstance(body, dict):
+            raise await self.fail('malformed_response', '模型响应必须为对象')
+        choices = body.get('choices')
+        if not isinstance(choices, list) or len(choices) != 1:
+            raise await self.fail('malformed_response', '模型响应必须包含一个完整 choice')
+        choice = choices[0]
+        if not isinstance(choice, dict):
+            raise await self.fail('malformed_response', '模型 choice 必须为对象')
+        message = choice.get('message')
+        if not isinstance(message, dict):
+            raise await self.fail('malformed_response', '模型响应缺少完整消息')
+        if message.get('content') is not None and not isinstance(message['content'], str):
+            raise await self.fail('malformed_response', '模型消息正文必须为字符串')
+        calls = message.get('tool_calls')
+        if calls:
+            if choice.get('finish_reason') != 'tool_calls' or not isinstance(calls, list):
+                raise await self.fail('tool_protocol', '工具响应缺少成功终止原因或调用数组')
+            await self.validate_calls(calls)
+        elif choice.get('finish_reason') != 'stop' or message.get('refusal'):
+            raise await self.fail('incomplete_output', '模型响应未正常结束',
+                                  finish_reason=choice.get('finish_reason'))
+        elif self.schema is str and not (message.get('content') or '').strip():
+            raise await self.fail('output_validation', '对话模型未返回正文')
+
+    async def validate_calls(self, calls):
+        try:
+            self.call_names, outputs, mixed = classify_calls(self, calls)
+        except ValueError as error:
+            raise await self.fail('tool_protocol', str(error), error)
+        runtime = any(name not in outputs for name in self.call_names.values())
+        if runtime and self.tool_round >= self.gateway.max_tool_rounds:
+            raise await self.fail('tool_protocol', '模型工具轮次已达到上限',
+                                  reason='max_tool_rounds', max_tool_rounds=self.gateway.max_tool_rounds)
+        for call in calls:
+            call_id = call['id']
+            try:
+                receipt = (rejection(self.call_names[call_id], 'submission_batch',
+                           '结构化提交必须单独成一个批次', '请仅发送一个结构化提交。')
+                           if mixed else check_call(self, call, outputs))
+            except ValueError as error:
+                raise await self.fail('tool_protocol', str(error), error)
+            if receipt:
+                self.rejections[call_id] = receipt
+                record = {'tool_call_id': call_id, 'tool_name': receipt['name'], 'arguments': {},
+                          'reused': False, 'error': receipt['error'], 'result': receipt}
+                self.tool_records.append(record)
+                await self.callback('emit', 'tool.error', record)
+        self.correction_round = self.correction_round + 1 if self.rejections else 0
+        if self.correction_round > self.correction_limit:
+            raise await self.fail('tool_protocol', '连续工具纠错次数已超过上限',
+                                  last_tool_error=next(reversed(self.rejections.values())),
+                                  correction_round=self.correction_round)
+        if runtime or self.rejections:
+            self.tool_round += 1
+
+    async def rejection_content(self, call_id):
+        receipt = self.rejections[call_id]
+        content = json.dumps(receipt, ensure_ascii=False)
+        message = {'role': 'tool', 'tool_call_id': call_id, 'name': self.call_names[call_id], 'content': content}
+        try:
+            metadata = await self.callback('on_tool_result', self.exchange, {
+                'message': message, 'tool_call_id': call_id, 'receipt': copy.deepcopy(receipt),
+                'reused': False, 'logical_exchange_id': self.logical_id, 'tool_round': self.tool_round})
+        except Exception as error:
+            raise await self.fail('event_callback', '工具拒绝回执持久化失败：' + call_id, error,
+                                  tool_call_id=call_id) from error
+        if isinstance(metadata, dict):
+            self.result_refs[call_id] = metadata
+        return content
 
     async def fail(self, category, message, cause=None, *, status='FAILED', **details):
         selected = next((error for error in causes(cause)

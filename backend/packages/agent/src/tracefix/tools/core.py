@@ -12,10 +12,37 @@ from dataclasses import dataclass, field
 from typing import Any, Awaitable, Generic, Literal, Protocol, TypeVar
 
 import jsonschema
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from tracefix.runtime.contracts import Contract, Phase, digest
 from tracefix.storage.artifacts import sanitize
+
+INPUT_ERROR_LIMIT = 320
+
+
+def input_error_summary(error):
+    if isinstance(error, jsonschema.ValidationError):
+        path = error.json_path
+        rule, expected = error.validator, error.validator_value
+        if rule == 'required':
+            field_name = next(name for name in expected if name not in error.instance)
+            path, expectation = f'{path}.{field_name}', '必填'
+        elif rule == 'additionalProperties':
+            extra = sorted(error.instance.keys() - error.schema.get('properties', {}).keys())
+            expectation = '删除未声明字段：' + ', '.join(extra)
+        elif rule in {'type', 'enum', 'const', 'minimum', 'maximum', 'minLength', 'maxLength',
+                      'minItems', 'maxItems', 'pattern', 'exclusiveMinimum', 'exclusiveMaximum'}:
+            expectation = f'{rule}={expected}'
+        else:
+            expectation = f'须满足 {rule} 约束'
+    elif isinstance(error, ValidationError):
+        from tracefix.messages import validation_details
+        detail = validation_details(error)[0]
+        path = '$' + ''.join(f'.{field}' for field in detail['field'])
+        expectation = detail['message']
+    else:
+        path, expectation = '$', '请检查对象字段和类型'
+    return sanitize(f'{path}: {expectation}')[:INPUT_ERROR_LIMIT]
 
 
 class ToolProtocolError(ValueError):
@@ -182,14 +209,14 @@ class ToolSpec:
 
     def validate(self, arguments):
         if not isinstance(arguments, dict):
-            raise ToolProtocolError('工具参数必须为 JSON 对象')
+            raise ToolProtocolError(f'{self.wire_name} $: 工具参数必须为 JSON 对象')
         try:
             jsonschema.validate(arguments, self.parameters)
             if isinstance(self.input_model, dict):
                 return copy.deepcopy(arguments)
             return self.input_model.model_validate(arguments, strict=True)
         except (ValueError, TypeError, jsonschema.ValidationError) as error:
-            raise ToolProtocolError('工具参数校验失败：' + sanitize(str(error))[:2000]) from error
+            raise ToolProtocolError(f'{self.wire_name} 工具参数校验失败：{input_error_summary(error)}') from error
 
 
 @dataclass(frozen=True)

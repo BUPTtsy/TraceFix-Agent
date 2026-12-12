@@ -8,6 +8,44 @@ from tracefix.tools.core import ToolRegistry, ToolSpec, model_tool_name
 from tracefix.tools.browser import browser_action, native_browser_tools
 
 
+def _history_batch(calls, results, registry, phase, restored):
+    if not isinstance(calls, list) or not calls:
+        raise ValueError('tool_calls 必须为非空数组')
+    rejected = set()
+    for result in results:
+        if not isinstance(result, dict) or result.get('role') != 'tool':
+            break
+        content = result.get('content')
+        if not isinstance(content, str) or not content.lstrip().startswith('{') or 'ToolCallRejected' not in content:
+            continue
+        try:
+            receipt = json.loads(content)
+        except ValueError as error:
+            raise ValueError('无效工具拒绝回执：' + str(result.get('tool_call_id'))) from error
+        if (isinstance(receipt, dict) and receipt.get('is_error') is True and receipt.get('executed') is False
+                and isinstance(receipt.get('error'), dict) and receipt['error'].get('type') == 'ToolCallRejected'):
+            call_id = result.get('tool_call_id')
+            if not isinstance(call_id, str):
+                raise ValueError('拒绝回执缺少工具调用 ID')
+            rejected.add(call_id)
+    pending, accepted = {}, []
+    for call in calls:
+        call_id = call.get('id') if isinstance(call, dict) else None
+        if not isinstance(call_id, str) or not call_id.strip() or call_id in pending:
+            raise ValueError('历史工具调用 ID 缺失或重复')
+        function = call.get('function')
+        if (call.get('type') != 'function' or not isinstance(function, dict)
+                or not isinstance(function.get('name'), str) or not isinstance(function.get('arguments'), str)):
+            raise ValueError('历史工具格式无效：' + call_id)
+        pending[call_id] = (function['name'], None)
+        if call_id not in rejected:
+            accepted.append(call)
+    if accepted:
+        for call in registry.validate_batch(accepted, phase, restored, wire_names=True):
+            pending[call.call_id] = (call.spec.wire_name, call.identity[1])
+    return pending
+
+
 class ModelProtocol:
     @staticmethod
     def audit_value(value):
@@ -74,7 +112,7 @@ class ModelProtocol:
                      tool['function']['parameters']) for tool in native_tools])
         completed = {}
         pending = {}
-        for message in messages:
+        for index, message in enumerate(messages):
             if not isinstance(message, dict):
                 raise ValueError('历史消息必须为对象')
             role = message.get('role')
@@ -86,7 +124,8 @@ class ModelProtocol:
                 if (not isinstance(message.get('content'), str)
                         or message.get('name', identity[0]) != identity[0]):
                     raise ValueError('tool 消息的 content/name 无效')
-                completed[call_id] = (identity, message['content'])
+                if identity[1] is not None:
+                    completed[call_id] = (identity, message['content'])
             else:
                 if pending:
                     raise ValueError('assistant tool_calls 尚未收到完整工具结果')
@@ -97,8 +136,9 @@ class ModelProtocol:
                         raise ValueError('只有 assistant 消息可以包含 tool_calls')
                     restored = {call_id: ((registry.get_wire(identity[0], phase).name, identity[1]), content)
                                 for call_id, (identity, content) in completed.items()}
-                    calls = registry.validate_batch(message['tool_calls'], phase, restored, wire_names=True)
-                    pending = {call.call_id: (call.spec.wire_name, call.identity[1]) for call in calls}
+                    calls = message['tool_calls']
+                    results = messages[index + 1:index + 1 + len(calls)] if isinstance(calls, list) else []
+                    pending = _history_batch(calls, results, registry, phase, restored)
         if pending:
             raise ValueError('assistant tool_calls 缺少工具结果，不能自动重放')
         return completed

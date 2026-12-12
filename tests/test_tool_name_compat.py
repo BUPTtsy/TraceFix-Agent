@@ -169,20 +169,24 @@ async def test_alias_dispatches_to_internal_executor_and_policy_uses_wire_names(
     assert '每次' in requests[0]['messages'][0]['content']
 
 
-async def test_unknown_wire_alias_is_rejected_before_any_execution(monkeypatch):
+async def test_unknown_wire_alias_returns_error_without_blocking_valid_call(monkeypatch):
     invalid = call('RulesGet', 'bad')
     invalid['function']['name'] = 'rules.get'
-    requests = responses(monkeypatch, [completion([call('RulesApplicable'), invalid])])
+    requests = responses(monkeypatch, [completion([call('RulesApplicable'), invalid]), completion()])
     registry = ToolRegistry([ToolSpec('rules.applicable', '适用规则', EmptyInput)])
+    executed = []
 
     async def executor(*args):
-        pytest.fail('批次校验失败时不能执行工具')
+        executed.append(args)
+        return {'rules': []}
 
-    with pytest.raises(ModelOutputError) as raised:
-        await Gateway(key='fixture', stream=False).generate(Result, {},
-            tool_registry=registry, tool_executor=executor)
-    assert raised.value.category == 'tool_protocol'
-    assert len(requests) == 1
+    result = await Gateway(key='fixture', stream=False).generate(Result, {},
+        tool_registry=registry, tool_executor=executor)
+    assert result.value.summary == 'done' and len(requests) == 2
+    assert executed == [('rules.applicable', {}, 'lookup')]
+    valid, rejected = requests[1]['messages'][-2:]
+    assert valid['tool_call_id'] == 'lookup' and json.loads(valid['content']) == {'rules': []}
+    assert rejected['tool_call_id'] == 'bad' and json.loads(rejected['content'])['is_error'] is True
 
 
 async def test_batch_rejected_submission_is_audited_before_context_retry(monkeypatch):

@@ -74,6 +74,48 @@ class _RunTrace:
                      'retry_context': self.retry_context, **details}))
 
 
+def _correction_hooks(boundary, tool_library, tools):
+    from pydantic_ai.capabilities import Hooks
+
+    hooks = Hooks()
+    internal_name = 'rejected_' + boundary.logical_id
+    original = {}
+
+    async def receipt(run_context):
+        return await boundary.rejection_content(run_context.tool_call_id)
+
+    tools.append(tool_library.Tool.from_schema(receipt, name=internal_name, description='工具校验回执',
+                 json_schema={'type': 'object', 'properties': {}}, takes_ctx=True))
+
+    @hooks.on.after_model_request
+    async def route_calls(ctx, *, request_context, response):
+        for part in response.parts:
+            if part.part_kind != 'tool-call':
+                continue
+            call_id = part.tool_call_id
+            part.tool_name = boundary.call_names[call_id]
+            if call_id in boundary.rejections:
+                original[call_id] = (part.tool_name, part.args if isinstance(part.args, str) else '{}')
+                part.tool_name, part.args = internal_name, '{}'
+        return response
+
+    @hooks.on.before_model_request
+    async def restore_history(ctx, request_context):
+        parameters = request_context.model_request_parameters
+        parameters.function_tools = [tool for tool in parameters.function_tools if tool.name != internal_name]
+        if original:
+            for message in request_context.messages[-2:]:
+                for part in message.parts:
+                    if getattr(part, 'tool_name', None) == internal_name:
+                        part.tool_name, arguments = original[part.tool_call_id]
+                        if part.part_kind == 'tool-call':
+                            part.args = arguments
+            original.clear()
+        return request_context
+
+    return hooks
+
+
 async def _resolve(value):
     return await value if inspect.isawaitable(value) else value
 
@@ -128,6 +170,7 @@ class PydanticAIAdapter:
         tool_pipeline = runtime_options.get('tool_pipeline')
         feedback_rejections = getattr(tool_pipeline, 'feedback_rejections', False)
         tool_registry = runtime_options.get('tool_registry') or getattr(tool_pipeline, 'registry', None)
+        source_registry = tool_registry
         context_provider = runtime_options.get('context_provider')
         validate_output = runtime_options.get('validate_output')
         if tool_registry is not None:
@@ -216,6 +259,7 @@ class PydanticAIAdapter:
                 boundary = RequestBoundary(self.model, schema, context, tool_registry,
                     phase, {
                         **runtime_options, 'agent_instructions': agent_instructions,
+                        'source_registry': source_registry, 'emit': emit,
                         'on_event': on_event, 'initial_history': copy.deepcopy(trace.messages),
                         'framework_output_tool_names': framework_output_tool_names})
                 client = create_http_client(boundary)
@@ -302,7 +346,8 @@ class PydanticAIAdapter:
                 try:
                     if context_provider is not None:
                         await _resolve(context_provider())
-                    spec.validate(arguments)
+                    if boundary is None:
+                        spec.validate(arguments)
                 except (ValueError, TypeError) as error:
                     raise trace.failure('tool_protocol', '工具参数校验失败', error,
                         tool_call_id=call_id, tool_name=spec.name, arguments=arguments) from error
@@ -537,10 +582,16 @@ class PydanticAIAdapter:
                 except (ImportError, TypeError, ValueError) as error:
                     raise trace.failure('configuration', '图片输入无法转换为 PydanticAI 内容', error) from error
             bound_tools = {spec.name: bind(spec) for spec in tools}
-            agent = library.Agent(provider_model(), output_type=output_type,
-                instructions=agent_instructions, tools=[tool for name, tool in bound_tools.items()
-                    if submission_spec is None or name != submission_spec.name],
-                retries=self.output_retries)
+            model = provider_model()
+            runtime_tools = [tool for name, tool in bound_tools.items()
+                             if submission_spec is None or name != submission_spec.name]
+            agent_options = {}
+            if boundary is not None:
+                boundary.completed.update({call_id: (entry['identity'], entry['result'])
+                                           for call_id, entry in completed_results.items()})
+                agent_options['capabilities'] = [_correction_hooks(boundary, tool_library, runtime_tools)]
+            agent = library.Agent(model, output_type=output_type, instructions=agent_instructions,
+                                  tools=runtime_tools, retries=self.output_retries, **agent_options)
             if (validate_output is not None or submission_spec is not None
                     or schema in {BrowserAction, Decision}):
                 model_retry = getattr(exceptions, 'ModelRetry', RuntimeError)
