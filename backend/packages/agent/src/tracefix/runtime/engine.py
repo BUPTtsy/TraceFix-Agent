@@ -2892,11 +2892,21 @@ class Engine:
                 return replayed
         return self.output(s, 'prelude')
 
+    def _replay_failed_candidate_on_entry(self, s):
+        """崩溃恢复从 VERIFY 重入（PATCH 已落盘、回放登记未完成）时同样回放已验证失败的候选；登记幂等。"""
+        if not (s.harness_job_id and s.harness_stage == 'candidate' and s.validation_index == 0
+                and s.replay_index == 0 and not s.validation_refs):
+            return None
+        return self.harness.replay_failed_candidate(self, s)
+
     async def verify(self, s, _):
         self.require_repair_rule_coverage(s)
         self.workspace.check_frozen(self.source)
         if digest(self.workspace.diff(s.patch_base_commit or 'HEAD').encode()) != s.patch_hash:
             raise PermissionError('补丁在验证开始后发生了变化')
+        replayed = self._replay_failed_candidate_on_entry(s)
+        if replayed is not None:
+            return replayed
         if s.validation_index >= 4 and self._finding_acceptance(s) is not None:
             s = await self.execute_finding_acceptance(s, verify=True)
             if s.phase == Phase.FINALIZE:

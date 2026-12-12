@@ -27,6 +27,8 @@ HARNESS_VERSION = 'harness/1'
 POLICY_VERSION = 'repair/1'
 # 已接纳增量 lineage 条目：回执定位 + 交接与遗留项（供最终报告与下一增量使用）。
 LINEAGE_KEYS = ('run_id', 'ref', 'commit', 'handoff_ref', 'unresolved')
+# 宿主反馈登记新调用的意图状态：pending 表示反馈引用已落盘、调用可能尚未分配。
+FEEDBACK_PENDING, FEEDBACK_ALLOCATED = 'pending', 'allocated'
 # 候选导出首版只接纳 create/modify，删除或改名会使整个候选被拒，需在执行前告知模型。
 SDK_SYSTEM_PROMPT = ('按冻结目标执行。无法继续时报告 blocker；不得提问或更改验收。'
     '不得删除、移动或重命名已有文件（含 Bash 的 rm/mv/git mv），否则整个候选会被拒绝；'
@@ -1151,6 +1153,39 @@ class HarnessRuntime:
             verification_ref=verification_ref, summary=summary, reason=reason, failure_ref=failure_ref)
         return engine.put(state, feedback.model_dump(mode='json'), name='候选验收反馈')
 
+    def _feedback_invocation(self, engine, state, key, issue):
+        """宿主反馈登记新调用（幂等）：先持久化反馈引用与"待分配"意图，再分配调用。
+
+        issue(session) 只在首次登记时调用，返回 feedback_ref、verification_ref、failure_ref、execution_id；
+        重入时是否已分配只看 store 中 Session 的调用号与反馈引用，不依赖内存状态。
+        返回 (intent, registered)：registered 为 True 表示本次完成登记，调用方据此发事件。"""
+        host = self._read(state)
+        intents = host.setdefault('feedback_intents', {})
+        intent = intents.get(key)
+        if intent is not None and intent['status'] == FEEDBACK_ALLOCATED:
+            return intent, False
+        session = self.session(state)
+        if intent is None:
+            intent = {**issue(session), 'from_invocation': session.invocation_no, 'status': FEEDBACK_PENDING}
+            intents[key] = intent
+            self._write(state, host)
+        if not self._invocation_allocated(session, intent):
+            self.store.allocate_invocation(session.session_id, scope_id=state.scope_id,
+                expected_revision=session.revision, feedback_ref=intent['feedback_ref'])
+        intent['status'] = FEEDBACK_ALLOCATED
+        self._write(state, host)
+        return intent, True
+
+    @staticmethod
+    def _invocation_allocated(session, intent):
+        if session.invocation_no == intent['from_invocation']:
+            return False
+        if session.invocation_no == intent['from_invocation'] + 1 and session.feedback_ref == intent['feedback_ref']:
+            return True
+        raise HarnessConflict(f'反馈调用登记与 Session 不一致：session={session.session_id} '
+            f'invocation_no={session.invocation_no} 意图起点={intent["from_invocation"]} '
+            f'feedback_ref={intent["feedback_ref"]}')
+
     def replay_failed_candidate(self, engine, state):
         """候选 patch_hash 命中本 Job 已失败签名时回放缓存失败结果，不再完整重验。"""
         from tracefix.runtime.harness_feedback import find_signature, settle_correction
@@ -1159,23 +1194,23 @@ class HarnessRuntime:
         signature = find_signature(state, state.patch_hash, session.session_id)
         if signature is None or signature['execution_id'] == state.sdk_execution_id:
             return None
-        execution = self.store.get_execution(state.sdk_execution_id, scope_id=state.scope_id)
-        host = self._read(state)
-        key = digest({'duplicate': execution.execution_id, 'patch': state.patch_hash})
-        existing = host.setdefault('feedback', {}).get(key)
-        if not (existing and session.feedback_ref == existing):
+
+        def issue(session):
+            execution = self.store.get_execution(state.sdk_execution_id, scope_id=state.scope_id)
             verification = engine.get(state, signature['verification_ref'])
             feedback_ref = self._issue_feedback(engine, state, execution,
                 verification_ref=signature['verification_ref'], candidate_commit=verification['candidate_commit'],
                 reason='duplicate_candidate', failure_ref=signature['failure_ref'],
                 summary='重复提交了本增量已验证失败的方案（patch_hash 相同），宿主复用缓存的失败结果；必须换一种方案')
-            self.store.allocate_invocation(session.session_id, scope_id=state.scope_id,
-                expected_revision=session.revision, feedback_ref=feedback_ref)
-            host['feedback'][key] = feedback_ref
-            self._write(state, host)
+            return {'feedback_ref': feedback_ref, 'verification_ref': signature['verification_ref'],
+                    'failure_ref': signature['failure_ref'], 'execution_id': execution.execution_id}
+
+        key = digest({'duplicate': state.sdk_execution_id, 'patch': state.patch_hash})
+        intent, registered = self._feedback_invocation(engine, state, key, issue)
+        if registered:
             engine.event(state, 'harness.candidate.duplicate', {'patch_hash': state.patch_hash,
-                'execution_id': execution.execution_id, 'first_execution_id': signature['execution_id'],
-                'verification_ref': signature['verification_ref'], 'feedback_ref': feedback_ref})
+                'execution_id': intent['execution_id'], 'first_execution_id': signature['execution_id'],
+                'verification_ref': signature['verification_ref'], 'feedback_ref': intent['feedback_ref']})
         state = settle_correction(engine, state)
         # 经 prelude 回到编码：重复回放必须越过循环检测边界，否则 code→patch→回放 会绕开无进展判定。
         return engine.output(engine.changed(state, phase=Phase.DIAGNOSE, harness_stage='coding'), 'prelude')
@@ -1335,32 +1370,33 @@ class HarnessRuntime:
     def failed_feedback(self, engine, state):
         from tracefix.runtime.harness_feedback import settle_correction
 
-        session = self.session(state)
         execution = self.store.get_execution(state.sdk_execution_id, scope_id=state.scope_id)
-        item = self.store.get_work_item(session.harness_task_id, scope_id=state.scope_id)
-        host = self._read(state)
-        feedback_key = digest({'execution': execution.execution_id, 'patch': state.patch_hash,
+
+        def issue(session):
+            item = self.store.get_work_item(session.harness_task_id, scope_id=state.scope_id)
+            candidate_commit = engine.workspace.head()
+            record = self.verification_record(engine, state, candidate_commit=candidate_commit,
+                                              passed=False, acceptance_refs=item.acceptance_refs)
+            verification_ref = engine.put(state, record.model_dump(mode='json'), name='失败候选验收')
+            failure, failure_ref = self._failure_artifact(engine, state)
+            summary = ('宿主确定性验证失败：feedback.failure 列出失败检查、期望与实际及证据 ref，据此修正候选'
+                       if failure['failed_checks'] else '宿主独立验证门禁未通过（运行环境采样失败、漂移或验证证据失效），无失败检查项')
+            feedback_ref = self._issue_feedback(engine, state, execution, verification_ref=verification_ref,
+                candidate_commit=candidate_commit, reason='verification_failed', summary=summary,
+                failure_ref=failure_ref)
+            return {'feedback_ref': feedback_ref, 'verification_ref': verification_ref, 'failure_ref': failure_ref,
+                    'execution_id': execution.execution_id}
+
+        key = digest({'execution': execution.execution_id, 'patch': state.patch_hash,
             'validation': state.validation_refs, 'checks': state.check_result_refs})
-        existing = host.setdefault('feedback', {}).get(feedback_key)
-        if existing and session.feedback_ref == existing:
-            return state
-        candidate_commit = engine.workspace.head()
-        record = self.verification_record(engine, state, candidate_commit=candidate_commit,
-                                          passed=False, acceptance_refs=item.acceptance_refs)
-        verification_ref = engine.put(state, record.model_dump(mode='json'), name='失败候选验收')
-        failure, failure_ref = self._failure_artifact(engine, state)
-        state = self._record_signature(engine, state, session, execution, verification_ref=verification_ref,
-            failure_ref=failure_ref, failure=failure, reason='verification_failed')
+        intent, registered = self._feedback_invocation(engine, state, key, issue)
+        # 重入时节点入口状态不含上次登记的签名：按持久化意图中的引用幂等补登。
+        state = self._record_signature(engine, state, self.session(state), execution,
+            verification_ref=intent['verification_ref'], failure_ref=intent['failure_ref'],
+            failure=engine.get(state, intent['failure_ref']), reason='verification_failed')
         state = settle_correction(engine, state)
-        summary = ('宿主确定性验证失败：feedback.failure 列出失败检查、期望与实际及证据 ref，据此修正候选'
-                   if failure['failed_checks'] else '宿主独立验证门禁未通过（运行环境采样失败、漂移或验证证据失效），无失败检查项')
-        feedback_ref = self._issue_feedback(engine, state, execution, verification_ref=verification_ref,
-            candidate_commit=candidate_commit, reason='verification_failed', summary=summary, failure_ref=failure_ref)
-        self.store.allocate_invocation(session.session_id, scope_id=state.scope_id,
-            expected_revision=session.revision, feedback_ref=feedback_ref)
-        host['feedback'][feedback_key] = feedback_ref
-        self._write(state, host)
-        engine.event(state, 'harness.gate.decided', {'passed': False, 'feedback_ref': feedback_ref})
+        if registered:
+            engine.event(state, 'harness.gate.decided', {'passed': False, 'feedback_ref': intent['feedback_ref']})
         return state
 
     async def review(self, engine, state):

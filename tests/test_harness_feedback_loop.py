@@ -267,3 +267,53 @@ async def test_strategy_correction_opens_new_invocation_listing_failed_plans(tmp
     assert set(failed) == set(seen[:2]) and all(entry['reason'] for entry in failed.values())
     assert third['loop_warning']['recovery'] == 'correct_strategy'
     assert '换' in third['instruction']
+
+
+class InjectedCrash(Exception):
+    """模拟进程在两个持久化步骤之间崩溃。"""
+
+
+def started_invocations(engine, run):
+    return [event['logical_invocation_id'].rsplit(':', 1)[1]
+            for event in events_of(engine, run, 'sdk.execution.started')]
+
+
+@pytest.mark.parametrize('crash_point', ['after_allocate', 'before_allocate'])
+async def test_duplicate_replay_registration_survives_crash_and_allocates_one_invocation(tmp_path, crash_point):
+    """重复候选回放登记新调用：在"分配后、落盘前"与"落盘后、分配前"崩溃，重入后都能恢复，且只多一个 invocation。"""
+    executor = ScriptedExecutor({'only': [NOT_FIXED, NOT_FIXED, FIXED]})
+    engine, state, harness = await create_engine(tmp_path, executor)
+    original_patch, patch_calls, crashes = engine.patch, [], []
+    real_allocate = harness.store.allocate_invocation
+
+    def allocate_with_crash(*args, **kwargs):
+        if crash_point == 'before_allocate':
+            raise InjectedCrash('落盘后、分配前崩溃')
+        real_allocate(*args, **kwargs)
+        raise InjectedCrash('分配后、落盘前崩溃')
+
+    async def patch_with_crash(current, node):
+        patch_calls.append(current.run_id)
+        if len(patch_calls) != 2:
+            return await original_patch(current, node)
+        harness.store.allocate_invocation = allocate_with_crash
+        try:
+            with pytest.raises(InjectedCrash):
+                await original_patch(current, node)
+        finally:
+            harness.store.allocate_invocation = real_allocate
+        crashes.append(crash_point)
+        # 进程重启后 Harness 从 store 中已持久化的 Run 状态经 prelude 恢复（此时 PATCH 已落盘，路由到 VERIFY）。
+        return engine.output(engine.store.load(current.run_id, current.scope_id), 'prelude')
+
+    engine.patch = patch_with_crash
+    output = await engine.run(state)
+    assert crashes == [crash_point]
+    assert harness.job(state).status == 'COMPLETED', output['data'].get('error')
+    session = coder_sessions(harness, state)[0]
+    run = engine.store.load(session.run_id, state.scope_id)
+    assert session.invocation_no == 3
+    assert started_invocations(engine, run) == ['1', '2', '3']
+    assert len(events_of(engine, run, 'harness.candidate.duplicate')) == 1
+    third = executor.coder_payloads()[2]
+    assert third['feedback']['reason'] == 'duplicate_candidate'
