@@ -302,6 +302,11 @@ class HarnessRuntime:
         self.projector = projector
 
     def project(self, state):
+        if self.job(state).status in {'COMPLETED', 'FAILED'}:
+            host = self._read(state)
+            if host.get('feedback_intents') or host.get('feedback_receipt'):
+                self._clear_feedback(host)
+                self._write(state, host)
         if self.projector is not None:
             self.projector(self.store, state.harness_job_id, state.scope_id)
 
@@ -324,7 +329,21 @@ class HarnessRuntime:
         path = self._directory(state.harness_job_id) / 'host-state.json'
         if path.is_symlink() or path.is_junction():
             raise PermissionError('Harness 宿主记录不能经过链接')
-        return json.loads(path.read_text(encoding='utf-8'))
+        host = json.loads(path.read_text(encoding='utf-8'))
+        changed = 'feedback' in host
+        if host.pop('feedback', None) or 'consumed' in host:
+            raise ValueError(f'Job {state.harness_job_id} 的旧版反馈无法确认分配状态，请重新发起')
+        for record in host.get('strategy_corrections', {}).values():
+            if 'consumed' not in record:
+                continue
+            if (record.pop('consumed') is not True or record.get('mode') != 'new_invocation'
+                    or not record.get('feedback_ref') or record.get('status') not in {None, CORRECTION_APPLIED}):
+                raise ValueError(f'Job {state.harness_job_id} 的旧版纠偏记录无法确认，请重新发起')
+            record['status'] = CORRECTION_APPLIED
+            changed = True
+        if changed:
+            self._write(state, host)
+        return host
 
     def _write(self, state, value):
         path = self._directory(state.harness_job_id) / 'host-state.json'
@@ -1167,13 +1186,15 @@ class HarnessRuntime:
 
     def _record_signature(self, engine, state, intent, *, reason, verdict):
         """按反馈意图登记本 Job 内的失败/放弃候选签名（幂等）；纯环境门禁失败（无失败检查）不算候选失败。"""
-        from tracefix.runtime.harness_feedback import VERDICT_VERIFIED_FAILED, candidate_signature, find_signature
+        from tracefix.runtime.harness_feedback import (VERDICT_VERIFIED_FAILED, candidate_signature,
+                                                       find_signature, has_verified_failure)
 
         identity = self._candidate_identity(state)
         if not state.patch_hash or find_signature(state, identity, verdict) is not None:
             return state
         failure = engine.get(state, intent['failure_ref'])
-        if verdict == VERDICT_VERIFIED_FAILED and not failure['failed_checks']:
+        if verdict == VERDICT_VERIFIED_FAILED and (
+                not failure['failed_checks'] or not has_verified_failure(engine, state)):
             return state
         entry = candidate_signature(identity, session_id=self.session(state).session_id,
             execution_id=intent['execution_id'], verification_ref=intent['verification_ref'],
@@ -1195,20 +1216,26 @@ class HarnessRuntime:
         返回 (intent, registered)：registered 为 True 表示本次完成登记，调用方据此发事件。"""
         host = self._read(state)
         intents = host.setdefault('feedback_intents', {})
-        intent = intents.get(key)
-        if intent is not None and intent['status'] == FEEDBACK_ALLOCATED:
-            return intent, False
         session = self.session(state)
+        receipt = host.get('feedback_receipt', {})
+        if receipt.get('key') == key and receipt['session_id'] == session.session_id:
+            return receipt['result'], False
+        intent = intents.get(key)
+        registered = intent is None or intent['status'] != FEEDBACK_ALLOCATED
         if intent is None:
-            intent = {**issue(session), 'from_invocation': session.invocation_no, 'status': FEEDBACK_PENDING}
+            intent = {**issue(session), 'from_invocation': session.invocation_no, 'status': FEEDBACK_PENDING,
+                      'session_id': session.session_id}
             intents[key] = intent
             self._write(state, host)
-        if not self._invocation_allocated(session, intent):
+        if registered and not self._invocation_allocated(session, intent):
             self.store.allocate_invocation(session.session_id, scope_id=state.scope_id,
                 expected_revision=session.revision, feedback_ref=intent['feedback_ref'])
-        intent['status'] = FEEDBACK_ALLOCATED
+        result = {field: value for field, value in intent.items()
+                  if field not in {'from_invocation', 'status', 'session_id'}}
+        host['feedback_receipt'] = {'key': key, 'session_id': session.session_id, 'result': result}
+        intents.pop(key, None)
         self._write(state, host)
-        return intent, True
+        return result, registered
 
     @staticmethod
     def _invocation_allocated(session, intent):
@@ -1264,7 +1291,9 @@ class HarnessRuntime:
             return self._restore_correction_grace(engine, state, correction)
         intent_key = 'correction:' + correction['key']
         # 已持久化登记意图说明上次已判定为新调用，重入时沿用，不再按（可能已变化的）调用号重新判定。
-        mode, execution = (('new_invocation', None) if intent_key in host.get('feedback_intents', {})
+        recovering = (intent_key in host.get('feedback_intents', {})
+                      or host.get('feedback_receipt', {}).get('key') == intent_key)
+        mode, execution = (('new_invocation', None) if recovering
                            else self._correction_mode(host, self.session(state)))
         if mode.startswith('deferred'):
             return self._defer_correction(engine, state, host, correction, mode, record)
@@ -1517,6 +1546,7 @@ class HarnessRuntime:
             owner=session.owner, owner_epoch=session.owner_epoch)
         host['lineage'].append({key: host['pending_accept'][key] for key in LINEAGE_KEYS})
         host.pop('pending_accept', None)
+        self._clear_feedback(host, session.session_id)
         self._write(state, host)
         engine.event(state, 'harness.increment.accepted', {'candidate_commit': candidate_commit,
             'handoff_ref': handoff_ref, 'revision_ref': receipt_ref, 'follow_ups': details['follow_ups']})
@@ -1560,7 +1590,15 @@ class HarnessRuntime:
         if not any(entry['commit'] == pending['commit'] for entry in host['lineage']):
             host['lineage'].append({key: pending[key] for key in LINEAGE_KEYS if key in pending})
         host.pop('pending_accept', None)
+        self._clear_feedback(host, session.session_id)
         self._write(state, host)
+
+    @staticmethod
+    def _clear_feedback(host, session_id=None):
+        if session_id is None or host.get('feedback_receipt', {}).get('session_id') == session_id:
+            host.pop('feedback_receipt', None)
+        host['feedback_intents'] = {key: intent for key, intent in host.get('feedback_intents', {}).items()
+                                    if session_id and intent.get('session_id', session_id) != session_id}
 
     async def final(self, engine, state):
         job = self.job(state)

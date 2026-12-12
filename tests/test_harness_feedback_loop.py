@@ -1,5 +1,6 @@
 """G3/G4：验证失败证据结构化回传、增量交接注入、重复候选回放与纠偏开启新调用。"""
 import json
+from unittest.mock import Mock
 
 import pytest
 
@@ -324,6 +325,7 @@ async def test_duplicate_replay_registration_survives_crash_and_allocates_one_in
     engine.patch = patch_with_crash
     output = await engine.run(state)
     assert crashes == [crash_point]
+    assert not harness._read(state).get('feedback_intents')
     assert harness.job(state).status == 'COMPLETED', output['data'].get('error')
     session = coder_sessions(harness, state)[0]
     run = engine.store.load(session.run_id, state.scope_id)
@@ -451,6 +453,68 @@ def signature_state(**updates):
     values = {'scope_id': 'scope', 'goal': '签名', 'url': 'http://app.test', 'patch_hash': 'patch-a',
               'environment_digest': 'env-a', 'test_spec_hash': 'spec-a', **updates}
     return RunState(**values)
+
+
+def test_infra():
+    state = signature_state(validation_refs=['gate'])
+    runtime, engine = Mock(), Mock()
+    runtime._candidate_identity.return_value = {}
+    engine.get.side_effect = lambda current, ref: {
+        'gate': {'kind': 'health', 'passed': False, 'artifact_ref': 'startup', 'patch_hash': state.patch_hash},
+        'startup': {'passed': False, 'error': 'service unavailable'},
+        'failure': {'failed_checks': [{'kind': 'health', 'name': 'startup'}]},
+    }[ref]
+    intent = dict(failure_ref='failure', execution_id='execution', verification_ref='verification')
+    assert HarnessRuntime._record_signature(runtime, engine, state, intent,
+        reason='verification_failed', verdict='verified_failed') is state
+    engine.changed.assert_not_called()
+
+
+def test_cap():
+    engine = Mock()
+    engine.workspace.diff.return_value = 'diff' * FEEDBACK_TOTAL
+    result = failure_digest(engine, signature_state(patch_hash='x' * FEEDBACK_TOTAL))
+    assert len(json.dumps(result, ensure_ascii=False)) <= FEEDBACK_TOTAL
+    assert result['truncated'] is True
+
+
+def test_migrate(tmp_path):
+    runtime = object.__new__(HarnessRuntime)
+    runtime.root = tmp_path
+    state = signature_state(harness_job_id='job')
+    runtime._write(state, {'strategy_corrections': {'key': {'consumed': True, 'mode': 'new_invocation',
+                                                           'feedback_ref': 'ref'}}})
+    record = runtime._read(state)['strategy_corrections']['key']
+    assert record == {'status': 'applied', 'mode': 'new_invocation', 'feedback_ref': 'ref'}
+
+
+def test_legacy():
+    state = signature_state(harness_job_id='job', failed_candidate_signatures=[{'patch_hash': 'patch-a'}])
+    with pytest.raises(ValueError, match='job.*重新发起'):
+        find_signature(state, {})
+
+
+def test_cleanup():
+    runtime = object.__new__(HarnessRuntime)
+    host = {}
+    runtime._read = Mock(return_value=host)
+    runtime._write = Mock()
+    runtime.session = Mock(return_value=Mock(session_id='session', invocation_no=1))
+    runtime.store = Mock()
+    issue = Mock(return_value={'feedback_ref': 'ref'})
+    state = signature_state()
+    assert runtime._feedback_invocation(None, state, 'key', issue)[1]
+    assert not host['feedback_intents']
+    assert not runtime._feedback_invocation(None, state, 'key', issue)[1]
+    runtime.store.allocate_invocation.assert_called_once()
+    host['feedback_intents'] = {'other': {'session_id': 'other'}, 'pending': {'session_id': 'session'}}
+    runtime._clear_feedback(host, 'session')
+    runtime._clear_feedback(host, 'session')
+    assert list(host['feedback_intents']) == ['other']
+    runtime.job = Mock(return_value=Mock(status='COMPLETED'))
+    runtime.projector = None
+    runtime.project(state)
+    assert not host['feedback_intents']
 
 
 def test_failed_signature_matches_only_same_input_environment_and_acceptance():

@@ -173,6 +173,20 @@ def _check_suite_entries(engine, state):
     return entries
 
 
+def has_verified_failure(engine, state):
+    for ref in state.validation_refs:
+        wrapper = engine.get(state, ref)
+        if wrapper.get('patch_hash') != state.patch_hash or wrapper.get('passed') is not False:
+            continue
+        if wrapper.get('kind') not in CHECK_LABELS or wrapper['kind'] == 'health':
+            continue
+        result = engine.get(state, wrapper['artifact_ref'])
+        if result.get('failure_kind') not in {'infrastructure', 'environment'} and result.get('passed') is False:
+            return True
+    return state.check_suite_stage == 'verify' and any(
+        engine.get(state, ref).get('status') == 'fail' for ref in state.check_result_refs)
+
+
 def collect_checks(engine, state):
     """当前候选的全部验证与逐项检查结果；失败项保留原文，由调用方清洗与裁剪。"""
     return _validation_entries(engine, state) + _check_suite_entries(engine, state)
@@ -211,12 +225,31 @@ def _partition_checks(entries, secrets):
     return failed, list(dict.fromkeys(passed))
 
 
+def _fit_feedback(result, total):
+    if serialized_length(result) <= total:
+        return result
+    result['truncated'] = True
+    for field in ('passed_summary', 'candidate_diff'):
+        if field in result:
+            result[field] = '' if field == 'passed_summary' else {'content': '', 'truncated': True}
+        if serialized_length(result) <= total:
+            return result
+    while result['failed_checks'] and serialized_length(result) > total:
+        result['failed_checks'].pop()
+        result['omitted_checks'] += 1
+    if serialized_length(result) > total:
+        result.pop('patch_hash', None)
+    if serialized_length(result) > total:
+        return {'truncated': True}
+    return result
+
+
 def budget_checks(entries, secrets=(), total=FEEDBACK_TOTAL):
     """失败项优先、按检查去重；结果整体的序列化长度不超过 total，通过项只汇成一行。"""
     failed, passed = _partition_checks(entries, secrets)
     summary = fit_text('通过：' + '、'.join(passed) if passed else '无通过项', PASSED_SUMMARY_LIMIT)[0]
     # omitted_checks 从全部失败项开始递减：位数只减不增，已度量的长度不会被事后撑大。
-    result = {'failed_checks': [], 'omitted_checks': len(failed), 'passed_summary': summary}
+    result = {'failed_checks': [], 'omitted_checks': len(failed), 'passed_summary': summary, 'truncated': True}
     for entry in failed:
         remaining = total - serialized_length(result) - LIST_SEPARATOR
         item = _clip_entry(entry, secrets, min(FEEDBACK_CHECK_LIMIT, remaining)) \
@@ -224,7 +257,9 @@ def budget_checks(entries, secrets=(), total=FEEDBACK_TOTAL):
         if item is not None:
             result['failed_checks'].append(item)
             result['omitted_checks'] -= 1
-    return result
+    if not result['omitted_checks'] and TRUNCATION_MARK not in summary:
+        result.pop('truncated')
+    return _fit_feedback(result, total)
 
 
 def failure_digest(engine, state, *, secrets=()):
@@ -234,8 +269,10 @@ def failure_digest(engine, state, *, secrets=()):
     shell = {'candidate_diff': {'content': content, **({'truncated': True} if truncated else {})},
              'patch_hash': state.patch_hash}
     # 两个对象合并后的序列化长度恰为二者之和（去掉一对花括号、补一个分隔符）。
-    checks = budget_checks(collect_checks(engine, state), secrets, FEEDBACK_TOTAL - serialized_length(shell))
-    return {**checks, **shell}
+    available = FEEDBACK_TOTAL - serialized_length(shell)
+    checks = budget_checks(collect_checks(engine, state), secrets,
+                           available if available >= FEEDBACK_MIN_ENTRY + PASSED_SUMMARY_LIMIT else FEEDBACK_TOTAL)
+    return _fit_feedback({**checks, **shell}, FEEDBACK_TOTAL)
 
 
 def failed_check_lines(failure, limit=SIGNATURE_CHECKS_LIMIT):
@@ -261,6 +298,8 @@ def candidate_signature(identity, *, session_id, execution_id, verification_ref,
 
 def find_signature(state, identity, verdict=VERDICT_VERIFIED_FAILED):
     """按完整匹配身份与裁决查找；默认只找宿主完整验证失败的候选（参与重复回放）。"""
+    if any(not entry.get('match_key') or not entry.get('verdict') for entry in state.failed_candidate_signatures):
+        raise ValueError(f'Job {state.harness_job_id} 的旧版候选签名无法判定，请重新发起')
     match_key = digest(identity)
     return next((entry for entry in state.failed_candidate_signatures
                  if entry.get('match_key') == match_key and entry.get('verdict') == verdict), None)
@@ -310,8 +349,14 @@ def correction_context(state, secrets=(), total=LOOP_WARNING_TOTAL):
                'signals': [_signal_view(signal, secrets) for signal in signals],
                'warning': _signal_view(warning, secrets) if isinstance(warning, dict) else None}
     while context['signals'] and serialized_length(context) > total:
+        context['truncated'] = True
         context['signals'].pop()
-    return context
+    for field in ('warning', 'reason', 'cause'):
+        if serialized_length(context) <= total:
+            break
+        context['truncated'] = True
+        context.pop(field)
+    return context if serialized_length(context) <= total else {'truncated': True}
 
 
 def mark_correction(state, index, status):
@@ -358,4 +403,10 @@ def handoff_context(session, handoff, secrets=(), total=HANDOFF_TOTAL):
                 context['truncated'] = True
                 break
             context[field].append(value)
-    return context
+    while context['completed'] and serialized_length(context) > total:
+        context['completed'].pop()
+        context['truncated'] = True
+    if serialized_length(context) > total:
+        context['candidate_commit'] = None
+        context['truncated'] = True
+    return context if serialized_length(context) <= total else {'truncated': True}
