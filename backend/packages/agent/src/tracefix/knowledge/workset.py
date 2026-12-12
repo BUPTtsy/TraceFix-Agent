@@ -7,6 +7,7 @@ import time
 from copy import deepcopy
 
 from tracefix.runtime.contracts import digest
+from tracefix.tools.result_files import result_file_mismatch
 
 VERSION_FIELDS = ('scope_id', 'source_manifest', 'patch_hash', 'page_generation',
                   'environment_digest', 'test_spec_hash')
@@ -331,7 +332,8 @@ def _expandable_value(original, channel, binding):
     if (original.get('learnable') is False or original.get('final_scoring_only') is True
             or original.get('source') in {'held_out', 'oracle', 'final_scoring_only'}):
         raise PermissionError('最终评价原件不可进入开发工作集')
-    reason = applicability(original, binding or {})
+    # 工具结果文件按写入时的完整版本双向严格比对；其余原件沿用 applicability 规则。
+    reason = applicability(original, binding or {}) or result_file_mismatch(original, binding or {})
     if reason:
         raise ValueError(f'{reason}：原件绑定的版本与当前 Run 不一致，已失效；'
                          '请重新执行原工具或重新观测获取最新结果')

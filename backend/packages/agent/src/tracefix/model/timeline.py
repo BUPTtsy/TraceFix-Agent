@@ -3,19 +3,31 @@
 PydanticAI 每次请求都会按自身历史重新生成完整消息；这里记录冻结的前缀、追加的
 上下文更新（以其插入时的历史长度为锚点）和压缩摘要，使相邻两次压缩之间发出的
 消息序列只追加、不改写，便于供应商复用前缀缓存。
+
+运行时插入的消息按来源识别：时间线记录自己插入的每条消息的 digest，中断恢复时从
+请求审计继承；用户发送的同形 JSON 不在记录中，压缩时按真实用户消息原文保留。
 """
 from __future__ import annotations
 
 import copy
 
+from tracefix.runtime.contracts import digest
+
+
+def runtime_message_digest(message: dict) -> str:
+    """消息来源登记用的标识：角色与内容的 digest。"""
+    return digest({'role': message.get('role'), 'content': message.get('content')})
+
 
 class RequestTimeline:
-    def __init__(self):
+    def __init__(self, runtime_digests=()):
         self.head = None
         self.view = None
         self.updates = []
         self.summary = None
         self.cut = 0
+        # 运行时插入消息的来源登记；恢复中断请求时由审计记录的 runtime_message_digests 继承。
+        self.runtime_digests = set(runtime_digests)
 
     @property
     def established(self) -> bool:
@@ -41,7 +53,12 @@ class RequestTimeline:
 
     def append_update(self, anchor: int, message: dict, view):
         self.updates.append((anchor, copy.deepcopy(message)))
+        self.runtime_digests.add(runtime_message_digest(message))
         self.view = copy.deepcopy(view)
+
+    def is_runtime_message(self, message: dict) -> bool:
+        """是否为本时间线（或被恢复的原请求）插入的运行时消息；用户输入永远返回 False。"""
+        return runtime_message_digest(message) in self.runtime_digests
 
     def render(self, tail, *, summarized=True):
         """按冻结前缀、摘要、历史与锚定的上下文更新生成请求消息。

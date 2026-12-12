@@ -87,7 +87,9 @@ class RequestBoundary(RequestArrangement):
             raise ModelError('工具历史压缩配置无效', category='configuration',
                              details={'error': str(error)}) from error
         # 同一请求循环内冻结前缀，上下文变化只追加；仅压缩时重建前缀。
-        self.timeline = RequestTimeline()
+        # 恢复中断请求时继承原请求登记的运行时插入消息，压缩时据此按来源折叠。
+        self.timeline = RequestTimeline(runtime_digests=options.get('runtime_message_digests') or ())
+        self.summary_user_section = ''
 
     async def callback(self, name, *arguments):
         function = self.options.get(name)
@@ -101,23 +103,29 @@ class RequestBoundary(RequestArrangement):
         if provider and not preserve:
             self.context = await resolve(provider())
         self._restore_assistant_fields(payload['messages'])
-        manifest, compacted = await self._arrange_messages(payload, preserve)
+        from tracefix.knowledge.assembler import ContextWindowError
+        try:
+            manifest, compacted = await self._arrange_messages(payload, preserve)
+        except ContextWindowError as error:
+            self.explain_window_error(error, payload)
+            raise
         if self.gateway.vision_model and any(isinstance(message.get('content'), list)
                 and any(part.get('type') == 'image_url' for part in message['content'])
                 for message in payload['messages']):
             payload['model'] = self.gateway.vision_model
         await self.callback('on_context', manifest, compacted)
         if manifest['request_tokens'] > self.assembler.available:
-            from tracefix.knowledge.assembler import ContextWindowError
-            raise ContextWindowError(manifest['request_tokens'], self.assembler.available,
-                                     ['system', 'schema', 'tools', 'tool_history'])
+            raise self.explain_window_error(ContextWindowError(
+                manifest['request_tokens'], self.assembler.available,
+                ['system', 'schema', 'tools', 'tool_history']), payload)
         self.request_count += 1
         record = {'url': str(request.url), 'headers': {'Authorization': '[REDACTED]'},
                   'json': copy.deepcopy(payload), 'logical_exchange_id': self.logical_id,
                   'attempt': self.request_count, 'tool_round': self.tool_round,
                   'context_manifest': copy.deepcopy(manifest),
                   'unprojected_messages': self.last_history,
-                  'tool_result_refs': copy.deepcopy(self.result_refs)}
+                  'tool_result_refs': copy.deepcopy(self.result_refs),
+                  'runtime_message_digests': sorted(self.timeline.runtime_digests)}
         self.requests.append(record)
         self.exchange = await self.callback('on_attempt', payload['model'], record, self.request_count)
         content = json.dumps(payload, ensure_ascii=False).encode()

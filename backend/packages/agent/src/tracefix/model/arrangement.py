@@ -7,10 +7,16 @@ from __future__ import annotations
 
 import copy
 
-from tracefix.model.compaction import compaction_cut, summarize_history
+from tracefix.model.compaction import (compaction_cut, summarize_history, user_message_text,
+                                       user_messages_to_archive)
 from tracefix.model.prompts import (canonical_context, serialize_context_update, serialize_request,
                                     system_instructions)
 from tracefix.model.timeline import RequestTimeline
+from tracefix.runtime.contracts import digest
+
+USER_ARCHIVE_CALLBACK = 'on_user_message_archive'
+USER_WINDOW_REASON = 'user_messages_fill_window'
+USER_WINDOW_BLOCK = 'user_messages'
 
 
 class RequestArrangement:
@@ -136,18 +142,39 @@ class RequestArrangement:
             manifest['history_compaction'] = compaction
         return manifest, bool(assembly and assembly.compacted)
 
-    def _compacted_candidate(self, payload, head, tail, cut):
-        summary_text, removed = summarize_history(tail[:cut], self.registry, self.phase, self.result_refs)
-        summary = {'role': 'user', 'content': summary_text}
+    def _real_user(self, message):
+        return message.get('role') == 'user' and not self.timeline.is_runtime_message(message)
+
+    async def _archive_user_messages(self, removed, newer_user_follows):
+        """被截断的更早用户消息原文先写入 artifact，摘要中引用其 ref；未配置存档端口时引用完整历史存档。"""
+        if not self.options.get(USER_ARCHIVE_CALLBACK):
+            return {}
+        refs = {}
+        for text in user_messages_to_archive(removed, runtime_digests=frozenset(self.timeline.runtime_digests),
+                                             newer_user_follows=newer_user_follows):
+            ref = await self.callback(USER_ARCHIVE_CALLBACK, text)
+            if not isinstance(ref, str) or not ref.strip():
+                raise RuntimeError(f'用户消息原文存档未返回有效引用（logical_exchange_id={self.logical_id}）')
+            refs[digest(text)] = ref
+        return refs
+
+    async def _compacted_candidate(self, payload, head, tail, cut):
+        newer_user_follows = any(self._real_user(message) for message in tail[cut:])
+        refs = await self._archive_user_messages(tail[:cut], newer_user_follows)
+        history = summarize_history(tail[:cut], self.registry, self.phase, self.result_refs,
+                                    runtime_digests=frozenset(self.timeline.runtime_digests),
+                                    user_message_refs=refs, newer_user_follows=newer_user_follows)
+        summary, removed = {'role': 'user', 'content': history.text}, history.removed_call_ids
         fresh_head = copy.deepcopy(head) if self.schema is str else self._fresh_head(head)
         candidate = {**payload, 'messages': fresh_head + [summary] + copy.deepcopy(tail[cut:])}
         assembly, view = None, None
         if self.schema is not str and any(message.get('role') == 'user' for message in fresh_head):
             assembly, view = self._fit_prefix(candidate)
         return {'head': candidate['messages'][:len(fresh_head)], 'summary': summary, 'cut': cut,
-                'removed': removed, 'assembly': assembly, 'view': view, 'tokens': self._tokens(candidate)}
+                'removed': removed, 'assembly': assembly, 'view': view, 'tokens': self._tokens(candidate),
+                'user_section': history.user_section}
 
-    def _compaction_plan(self, payload, head, tail):
+    async def _compaction_plan(self, payload, head, tail):
         """从保留 K 轮开始逐步减少保留轮数，返回第一个放得下的方案；都放不下时返回最激进的方案。"""
         from tracefix.knowledge.assembler import ContextWindowError
 
@@ -157,7 +184,7 @@ class RequestArrangement:
             if cut is None or cut <= self.timeline.cut:
                 continue
             try:
-                plan = {**self._compacted_candidate(payload, head, tail, cut), 'keep': keep}
+                plan = {**await self._compacted_candidate(payload, head, tail, cut), 'keep': keep}
             except ContextWindowError as error:
                 last_error = error
                 continue
@@ -171,10 +198,11 @@ class RequestArrangement:
         history_before = (self.timeline.render(tail, summarized=False) if self.timeline.established
                           else copy.deepcopy(payload['messages']))
         tokens_before = self._tokens(payload)
-        plan = self._compaction_plan(payload, head, tail)
+        plan = await self._compaction_plan(payload, head, tail)
         if plan is None:
             return None
         self.timeline.establish(plan['head'], plan['view'], summary=plan['summary'], cut=plan['cut'])
+        self.summary_user_section = plan['user_section']
         payload['messages'] = self.timeline.render(tail)
         tokens_after = self._tokens(payload)
         record = {'messages': history_before, 'summary': plan['summary']['content'],
@@ -185,3 +213,31 @@ class RequestArrangement:
         return {'assembly': plan['assembly'], 'tokens_before': tokens_before, 'tokens_after': tokens_after,
                 'removed_tool_call_ids': plan['removed'], 'kept_rounds': plan['keep'],
                 'summary_ref': refs.get('summary_ref'), 'history_ref': refs.get('history_ref')}
+
+    def _user_message_tokens(self, payload):
+        """请求中真实用户消息的 token：保留区内的用户消息加摘要中的用户消息区块；返回（合计, 最近一条）。"""
+        counter = self.assembler.counter
+        head_size = len(RequestTimeline.split(payload['messages'])[0])
+        summary = self.timeline.summary
+        total = latest = 0
+        for message in payload['messages'][head_size:]:
+            if summary is not None and message == summary:
+                total += counter.count(self.summary_user_section) if self.summary_user_section else 0
+            elif self._real_user(message):
+                latest = counter.count(user_message_text(message.get('content')))
+                total += latest
+        return total, latest
+
+    def explain_window_error(self, error, payload):
+        """超窗错误补充用户消息占用；去掉用户消息后其余内容放得下时，标明是用户消息占满窗口。"""
+        user_tokens, latest_tokens = self._user_message_tokens(payload)
+        request_tokens = self._tokens(payload)
+        available = self.assembler.available
+        error.details.update(user_message_tokens=user_tokens, latest_user_message_tokens=latest_tokens,
+                             request_tokens=request_tokens)
+        if user_tokens and request_tokens - user_tokens <= available:
+            error.details['reason'] = USER_WINDOW_REASON
+            error.details['protected_blocks'] = [*error.details.get('protected_blocks', ()), USER_WINDOW_BLOCK]
+            error.details['message'] = (f'用户消息占满上下文窗口：用户消息共 {user_tokens} token（最近一条 '
+                                        f'{latest_tokens} token），可用 {available} token；请精简用户消息后恢复。')
+        return error

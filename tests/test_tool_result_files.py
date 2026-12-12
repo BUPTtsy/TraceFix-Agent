@@ -404,3 +404,56 @@ async def test_result_file_is_bound_to_run_version(engine_with_large_file, patch
         **engine.tool_result_stores(state)).execute('context.expand', index['read_with']['arguments'], 'stale')
     assert stale.is_error is True
     assert 'patch_hash' in stale.error['message'] and '重新执行' in stale.error['message']
+
+
+@pytest.mark.parametrize(('written', 'current'), [
+    ('patch-a', None), ('patch-a', 'patch-b'), (None, 'patch-b')])
+async def test_result_file_binding_is_compared_in_both_directions(engine_with_large_file, written, current):
+    engine, state = engine_with_large_file
+    state.patch_hash = written
+    pipeline = build_runtime_tools(engine, state, PatchProposal).pipeline(**engine.tool_result_stores(state))
+    path = str(engine.workspace.root / 'src' / 'big.ts')
+    index = (await pipeline.execute('Read', {'file_path': path}, 'big-read')).result['result_file']
+    state.patch_hash = current
+    stale = await build_runtime_tools(engine, state, PatchProposal).pipeline(
+        **engine.tool_result_stores(state)).execute('context.expand', index['read_with']['arguments'], 'stale')
+    assert stale.is_error is True and 'patch_hash' in stale.error['message']
+
+
+@pytest.mark.parametrize('field', ['scope_id', 'source_manifest', 'patch_hash', 'environment_digest',
+                                   'test_spec_hash'])
+@pytest.mark.parametrize('direction', ['set_to_unset', 'unset_to_set', 'changed'])
+def test_every_binding_field_is_strictly_checked(tmp_path, field, direction):
+    from tracefix.tools.result_files import RESULT_BINDING_FIELDS, versioned_result_file
+    from types import SimpleNamespace
+    artifacts = Artifacts(tmp_path / 'artifacts')
+    written = {name: f'{name}-v1' for name in RESULT_BINDING_FIELDS}
+    current = dict(written)
+    if direction == 'set_to_unset':
+        current[field] = None
+    elif direction == 'unset_to_set':
+        written[field] = None
+    else:
+        current[field] = f'{field}-v2'
+    ref = artifacts.put('scope', 'run', versioned_result_file('line 1\nline 2', SimpleNamespace(**written)))
+    with pytest.raises(ValueError, match=field):
+        expand_reference(artifacts, 'scope', 'run', ref, channel='text', binding=current)
+    assert expand_reference(artifacts, 'scope', 'run', ref, channel='text',
+                            binding={**written})['text'] == 'line 1\nline 2'
+
+
+def test_failure_detection_is_iterative_for_deeply_nested_results():
+    from tracefix.tools.result_files import failed_result
+    nested = {'exit_code': 2}
+    for depth in range(3000):
+        nested = {'level': depth, 'children': [nested]}
+    assert failed_result(nested) is True
+    assert failed_result({'children': [{'ok': True}], 'items': [[{'passed': True}]]}) is False
+
+
+def test_multiline_sections_keep_document_order():
+    from tracefix.tools.result_files import render_result_file
+    text = render_result_file({'b': 'b1\nb2', 'a': [{'x': 'x1\nx2'}, 'plain'], 'c': {'d': 'd1\nd2'}})
+    headers = [line for line in text.splitlines() if line.startswith('## ')]
+    assert headers == ['## result', '## result.b', '## result.a[0].x', '## result.c.d']
+    assert '<见下方分节 result.a[0].x，共 2 行>' in text and '"plain"' in text

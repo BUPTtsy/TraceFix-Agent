@@ -8,8 +8,10 @@ from __future__ import annotations
 import json
 import os
 from dataclasses import dataclass, field
+from typing import NamedTuple
 
-from tracefix.model.prompts import is_context_update
+from tracefix.model.timeline import runtime_message_digest
+from tracefix.runtime.contracts import digest as content_digest
 from tracefix.tools.result_files import FAILURE_TEXT, failed_result
 
 COMPACTION_THRESHOLD_ENV = 'TRACEFIX_COMPACTION_THRESHOLD'
@@ -24,6 +26,20 @@ FAILURE_BUDGET_CHARS = 6000
 FAILURE_ENTRY_CHARS = 1500
 FAILURE_ERROR_CHARS = 600
 FAILURE_TAIL_LINES = 20
+# 失败区按条目分配预算：每条至少分到下限，超出份额时截断该条而不是整条丢弃；
+# 截断后仍保留标题（工具名、call_id、参数）、错误摘要与尾部若干行。
+FAILURE_ENTRY_MIN_CHARS = 800
+FAILURE_HEADER_CHARS = 400
+FAILURE_SUMMARY_CHARS = 300
+FAILURE_MIN_TAIL_LINES = 3
+FAILURE_LINE_CHARS = 200
+FAILURE_SECTION_TITLE = '失败与未决结果（优先保留原文）'
+# 更早的真实用户消息在摘要中的专用预算；超出时保留开头与结尾、截断中间，原文另存 artifact。
+# 最近一条用户消息始终原文保留，不受该预算约束。
+USER_MESSAGE_BUDGET_CHARS = 6000
+USER_MESSAGE_MIN_EDGE_CHARS = 200
+USER_SECTION_TITLE = '用户消息（仍然有效；最近一条原文保留，更早消息超出预算时截断中间部分）'
+USER_ARCHIVE_FALLBACK = '压缩前完整历史存档'
 OTHER_BUDGET_CHARS = 6000
 ARGUMENT_CHARS = 300
 NOTE_CHARS = 600
@@ -155,24 +171,62 @@ class HistoryDigest:
     removed_call_ids: list = field(default_factory=list)
 
 
-def _failure_entry(record: ToolCallRecord) -> str:
+def _clip_text(text: str, limit: int) -> str:
+    return text if len(text) <= limit else text[:limit] + '…'
+
+
+@dataclass(frozen=True)
+class FailureEntry:
+    """一条失败记录：标题与错误摘要必须保留，细节超出份额时只保留尾部。"""
+    header: str
+    summary: tuple
+    details: tuple
+    reference: str | None
+
+    @property
+    def full_text(self) -> str:
+        reference = (f'  完整结果: {self.reference}',) if self.reference else ()
+        return '\n'.join((self.header, *self.summary, *self.details, *reference))
+
+    def render(self, limit: int) -> str:
+        text = self.full_text
+        return text if len(text) <= limit else self._truncated(limit)
+
+    def _truncated(self, limit: int) -> str:
+        fixed = [_clip_text(self.header, FAILURE_HEADER_CHARS),
+                 *(_clip_text(line, FAILURE_SUMMARY_CHARS) for line in self.summary),
+                 f'  …[本条已截断，完整结果见 {self.reference or USER_ARCHIVE_FALLBACK}]']
+        used = sum(len(line) + 1 for line in fixed)
+        detail_lines = '\n'.join(self.details).splitlines()
+        return '\n'.join([*fixed, *_tail_lines(detail_lines, limit - used)])
+
+
+def _tail_lines(lines: list[str], budget: int) -> list[str]:
+    """从末尾向前保留行：至少 FAILURE_MIN_TAIL_LINES 行，其余在预算内尽量多保留。"""
+    kept, used = [], 0
+    for line in reversed(lines):
+        clipped = _clip_text(line, FAILURE_LINE_CHARS)
+        if len(kept) >= FAILURE_MIN_TAIL_LINES and used + len(clipped) + 1 > budget:
+            break
+        kept.append(clipped)
+        used += len(clipped) + 1
+    return list(reversed(kept))
+
+
+def _failure_entry(record: ToolCallRecord) -> FailureEntry:
     header = f'- [{record.name} call_id={record.call_id}] 参数 {_compact(record.arguments, ARGUMENT_CHARS)}'
     if isinstance(record.receipt, str):
-        return header + '\n' + _tail(record.receipt, FAILURE_ENTRY_CHARS)
-    parts = [header]
+        matched = [line for line in record.receipt.splitlines() if FAILURE_TEXT.search(line)]
+        summary = (f'  错误: {matched[-1]}',) if matched else ()
+        return FailureEntry(header, summary, (_tail(record.receipt, FAILURE_ENTRY_CHARS),), None)
     receipt = record.receipt if isinstance(record.receipt, dict) else {'result': record.receipt}
-    for key in ('error', 'business_outcome'):
-        if receipt.get(key):
-            parts.append(f'  {key}: ' + _compact(receipt[key], FAILURE_ERROR_CHARS))
-    status = record.status
-    if status:
-        parts.append('  状态: ' + _compact(status, ARGUMENT_CHARS))
+    summary = [f'  {key}: ' + _compact(receipt[key], FAILURE_ERROR_CHARS)
+               for key in ('error', 'business_outcome') if receipt.get(key)]
+    if record.status:
+        summary.append('  状态: ' + _compact(record.status, ARGUMENT_CHARS))
     payload = record.payload if isinstance(record.payload, dict) else {}
-    parts.extend(_failure_outputs(payload, record.result_file))
-    reference = record.reference()
-    if reference:
-        parts.append(f'  完整结果: {reference}')
-    return '\n'.join(parts)
+    details = _failure_outputs(payload, record.result_file)
+    return FailureEntry(header, tuple(summary), tuple(details), record.reference())
 
 
 def _failure_outputs(payload: dict, index: dict) -> list[str]:
@@ -227,7 +281,7 @@ def _snapshot_entry(record: ToolCallRecord) -> str:
             f'{_compact(record.payload, SNAPSHOT_CHARS)}' + (f' ref={reference}' if reference else ''))
 
 
-def _user_text(content) -> str:
+def user_message_text(content) -> str:
     """用户消息原文；多模态内容保留全部文本片段，图片以占位符标出。"""
     if not isinstance(content, list):
         return content if isinstance(content, str) else json.dumps(content, ensure_ascii=False, default=str)
@@ -253,7 +307,12 @@ def _classify(digest: HistoryDigest, record: ToolCallRecord):
             digest.superseded_observations += 1
 
 
-def _collect(messages, registry, phase, result_refs) -> HistoryDigest:
+def _real_user(message, runtime_digests) -> bool:
+    """真实用户消息：user 角色且不是运行时登记过的插入消息（按来源而非内容形状判定）。"""
+    return message.get('role') == 'user' and runtime_message_digest(message) not in runtime_digests
+
+
+def _collect(messages, registry, phase, result_refs, runtime_digests) -> HistoryDigest:
     digest, pending = HistoryDigest(), {}
     for message in messages:
         role = message.get('role')
@@ -269,44 +328,89 @@ def _collect(messages, registry, phase, result_refs) -> HistoryDigest:
             reference = (result_refs.get(call_id) or {}).get('result_ref')
             _classify(digest, ToolCallRecord(call_id, name, function.get('arguments', ''), spec,
                                              _receipt(message.get('content')), reference))
-        elif role == 'user' and not is_context_update(message.get('content')):
-            digest.user_messages.append('- ' + _user_text(message.get('content')))
+        elif _real_user(message, runtime_digests):
+            digest.user_messages.append(user_message_text(message.get('content')))
         else:
             digest.dropped_messages += 1
     return digest
 
 
-def _fit(entries: list[str], budget: int, *, newest_first: bool) -> tuple[list[str], int]:
-    """在预算内保留条目；newest_first 时优先保留最近的条目，输出仍按时间顺序。"""
-    ordered = list(reversed(entries)) if newest_first else list(entries)
+def _fit(entries: list[str], budget: int) -> tuple[list[str], int]:
+    """按时间顺序在预算内保留条目，返回（保留的条目, 未展开条数）。"""
     kept, used = [], 0
-    for entry in ordered:
+    for entry in entries:
         if used + len(entry) + 1 > budget:
             break
         kept.append(entry)
         used += len(entry) + 1
-    omitted = len(entries) - len(kept)
-    return (list(reversed(kept)) if newest_first else kept), omitted
+    return kept, len(entries) - len(kept)
 
 
-def _section(title: str, entries: list[str], budget: int, *, newest_first=False) -> tuple[list[str], int]:
+def _section(title: str, entries: list[str], budget: int) -> tuple[list[str], int]:
     if not entries:
         return [], 0
-    kept, omitted = _fit(entries, budget, newest_first=newest_first)
+    kept, omitted = _fit(entries, budget)
     lines = [f'## {title}', *kept]
     if omitted:
         lines.append(f'- 另有 {omitted} 条因摘要预算未展开，可按完整历史存档查看。')
     return lines, sum(len(entry) + 1 for entry in kept)
 
 
-def render_summary(digest: HistoryDigest) -> str:
-    lines = [f'<{SUMMARY_TAG}>', SUMMARY_PREAMBLE]
-    failure_lines, _ = _section('失败与未决结果（优先保留原文）', digest.failures,
-                                FAILURE_BUDGET_CHARS, newest_first=True)
-    lines.extend(failure_lines)
-    if digest.user_messages:
-        # 用户在工具轮次之间给出的指令仍然有效，原文保留且不受摘要预算裁剪。
-        lines.extend(['## 用户消息（原文保留，仍然有效）', *digest.user_messages])
+def _failure_shares(lengths: list[int]) -> list[int]:
+    """失败区预算按条目分配：短条目按实际长度，剩余预算由更长的条目均分，每条不低于下限。"""
+    shares, remaining = [0] * len(lengths), FAILURE_BUDGET_CHARS
+    ordered = sorted(range(len(lengths)), key=lengths.__getitem__)
+    for position, index in enumerate(ordered):
+        fair = max(FAILURE_ENTRY_MIN_CHARS, remaining // (len(lengths) - position))
+        shares[index] = min(lengths[index], fair)
+        remaining = max(0, remaining - shares[index])
+    return shares
+
+
+def _failure_section(entries: list[FailureEntry]) -> list[str]:
+    """每条失败都保留；超出份额的条目被截断为标题、错误摘要与尾部若干行。"""
+    if not entries:
+        return []
+    shares = _failure_shares([len(entry.full_text) for entry in entries])
+    return [f'## {FAILURE_SECTION_TITLE}', *(entry.render(share) for entry, share in zip(entries, shares))]
+
+
+def _user_truncation_edges(texts: list[str], newer_user_follows: bool) -> dict[int, int]:
+    """需截断的更早用户消息：{下标: 开头与结尾各保留的字符数}。
+
+    其后没有更新的用户消息时，最后一条就是最近的用户消息，原文保留、不参与预算。
+    """
+    earlier = len(texts) if newer_user_follows else len(texts) - 1
+    if earlier <= 0 or sum(len(text) for text in texts[:earlier]) <= USER_MESSAGE_BUDGET_CHARS:
+        return {}
+    edge = max(USER_MESSAGE_MIN_EDGE_CHARS, USER_MESSAGE_BUDGET_CHARS // earlier // 2)
+    return {index: edge for index in range(earlier) if len(texts[index]) > 2 * edge}
+
+
+def user_messages_to_archive(messages, *, runtime_digests=frozenset(), newer_user_follows: bool) -> list[str]:
+    """压缩段内将被截断的更早用户消息原文；调用方先存档，再把 ref 交给 summarize_history。"""
+    texts = [user_message_text(message.get('content')) for message in messages
+             if _real_user(message, runtime_digests)]
+    return [texts[index] for index in sorted(_user_truncation_edges(texts, newer_user_follows))]
+
+
+def _truncate_middle(text: str, edge: int, ref: str | None) -> str:
+    omitted = len(text) - 2 * edge
+    marker = f'\n…[已截断中间 {omitted} 字符，原文见 ref={ref or USER_ARCHIVE_FALLBACK}]…\n'
+    return text[:edge] + marker + text[len(text) - edge:]
+
+
+def _user_section(texts: list[str], refs, newer_user_follows: bool) -> list[str]:
+    if not texts:
+        return []
+    edges = _user_truncation_edges(texts, newer_user_follows)
+    rendered = [_truncate_middle(text, edges[index], refs.get(content_digest(text))) if index in edges else text
+                for index, text in enumerate(texts)]
+    return [f'## {USER_SECTION_TITLE}', *('- ' + text for text in rendered)]
+
+
+def render_summary(digest: HistoryDigest, user_lines: list[str]) -> str:
+    lines = [f'<{SUMMARY_TAG}>', SUMMARY_PREAMBLE, *_failure_section(digest.failures), *user_lines]
     remaining = OTHER_BUDGET_CHARS
     notes = digest.notes[-NOTE_LIMIT:]
     for title, entries in (('已执行的副作用及结果', digest.effects),
@@ -334,7 +438,21 @@ def _omitted_lines(digest: HistoryDigest) -> list[str]:
     return ['## 已裁剪', *omitted] if omitted else []
 
 
-def summarize_history(messages, registry, phase, result_refs) -> tuple[str, list[str]]:
-    """把被移出的早期消息写成一条摘要，返回（摘要正文, 被移除的 tool_call_id）。"""
-    digest = _collect(messages, registry, phase, result_refs or {})
-    return render_summary(digest), digest.removed_call_ids
+class HistorySummary(NamedTuple):
+    text: str
+    removed_call_ids: list
+    # 摘要中的用户消息区块正文，供超窗诊断统计用户消息占用。
+    user_section: str
+
+
+def summarize_history(messages, registry, phase, result_refs, *, runtime_digests=frozenset(),
+                      user_message_refs=None, newer_user_follows=False) -> HistorySummary:
+    """把被移出的早期消息写成一条摘要。
+
+    runtime_digests 为运行时插入消息的来源登记，只有登记过的消息被折叠；
+    user_message_refs 为被截断用户消息原文的存档引用（按原文 digest 索引）；
+    newer_user_follows 表示保留区内还有更新的用户消息，此时压缩段内的用户消息都算更早消息。
+    """
+    digest = _collect(messages, registry, phase, result_refs or {}, runtime_digests)
+    user_lines = _user_section(digest.user_messages, user_message_refs or {}, newer_user_follows)
+    return HistorySummary(render_summary(digest, user_lines), digest.removed_call_ids, '\n'.join(user_lines))

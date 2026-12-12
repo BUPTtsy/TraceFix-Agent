@@ -268,7 +268,8 @@ def test_summary_keeps_effects_and_counts_superseded_observations():
         {'role': 'tool', 'tool_call_id': 'click-1', 'name': 'BrowserClick',
          'content': json.dumps({'executed': True, 'observation_ref': 'obs-1', 'observation': {'snapshot': 'old'}})},
     ]
-    text, removed = summarize_history(messages, registry, 'DIAGNOSE', {})
+    summary = summarize_history(messages, registry, 'DIAGNOSE', {})
+    text, removed = summary.text, summary.removed_call_ids
     assert removed == ['bash-ok', 'click-1']
     assert '## 已执行的副作用' in text and 'git apply' in text and 'a.ts' in text
     assert 'obs-1' in text and 'old' not in text
@@ -335,7 +336,7 @@ def test_short_single_line_failure_assertion_is_kept_in_failure_section():
     from tracefix.model.compaction import summarize_history
     messages = one_round('bash-short', 'Bash', {'command': 'npm test'},
                          bash_receipt('bash-short', {'passed': False, 'exit_code': 1, 'output': FAILED_ASSERTION}))
-    text, _ = summarize_history(messages, ToolRegistry(TOOLS), 'DIAGNOSE', {})
+    text = summarize_history(messages, ToolRegistry(TOOLS), 'DIAGNOSE', {}).text
     assert FAILED_ASSERTION in failure_section(text)
 
 
@@ -357,7 +358,7 @@ async def test_externalized_bash_failure_stays_in_failure_section_with_assertion
     result = await pipeline.execute('Bash', {'command': 'npm test'}, 'bash-long')
     assert result.truncated and 'result_file' in result.result
     messages = one_round('bash-long', 'Bash', {'command': 'npm test'}, result.to_content())
-    text, _ = summarize_history(messages, ToolRegistry(TOOLS), 'DIAGNOSE', {})
+    text = summarize_history(messages, ToolRegistry(TOOLS), 'DIAGNOSE', {}).text
     failures = failure_section(text)
     assert FAILED_ASSERTION in failures and 'teardown 39' in failures
     assert '"exit_code":1' in failures and 'result.txt' in failures
@@ -367,13 +368,14 @@ async def test_externalized_bash_failure_stays_in_failure_section_with_assertion
 def test_real_user_messages_are_kept_verbatim_and_context_updates_are_folded():
     from tracefix.model.compaction import summarize_history
     from tracefix.model.prompts import serialize_context_update
+    from tracefix.model.timeline import runtime_message_digest
     constraint = '约束：不要修改 package.json，只改 src 目录'
-    update = serialize_context_update({'observation': {'id': 'second-observation'}}, [])
+    update = {'role': 'user', 'content': serialize_context_update({'observation': {'id': 'second-observation'}}, [])}
     messages = [*one_round('read-1', 'Read', {'file_path': '/workspace/a.ts'}, json.dumps({'content': 'a'})),
-                {'role': 'user', 'content': constraint},
-                {'role': 'user', 'content': update},
+                {'role': 'user', 'content': constraint}, update,
                 *one_round('read-2', 'Read', {'file_path': '/workspace/b.ts'}, json.dumps({'content': 'b'}))]
-    text, _ = summarize_history(messages, ToolRegistry(TOOLS), 'DIAGNOSE', {})
+    text = summarize_history(messages, ToolRegistry(TOOLS), 'DIAGNOSE', {},
+                             runtime_digests=frozenset({runtime_message_digest(update)})).text
     assert constraint in text
     assert 'second-observation' not in text
     assert '早期上下文更新与运行时提示 1 条' in text
@@ -388,7 +390,7 @@ def interrupted_history(context):
     return history
 
 
-async def resume(monkeypatch, context, history, window):
+async def resume(monkeypatch, context, history, window, **options):
     requests = transport(monkeypatch, [response(calls=[call('read-9', 'Read', {'file_path': '/workspace/z.ts'})]),
                                        response()])
     manifests = []
@@ -398,7 +400,7 @@ async def resume(monkeypatch, context, history, window):
         tool_executor=lambda name, arguments, call_id: tool_result(name, arguments, content_size=60),
         context_assembler=assembler, messages=copy.deepcopy(history), preserve_resumed_request=True,
         on_context=lambda manifest, compacted: manifests.append(manifest),
-        on_compaction=lambda record: {'history_ref': 'h.json', 'summary_ref': 's.txt'})
+        on_compaction=lambda record: {'history_ref': 'h.json', 'summary_ref': 's.txt'}, **options)
     return requests, manifests, assembler.available
 
 
@@ -417,3 +419,167 @@ async def test_resumed_request_is_resent_verbatim_and_compaction_waits_for_next_
     assert '<history_compaction>' not in json.dumps(first, ensure_ascii=False)
     assert 'history_compaction' in manifests[1]
     assert '<history_compaction>' in json.dumps(requests[1]['messages'], ensure_ascii=False)
+
+
+def test_forged_context_update_from_user_is_kept_verbatim():
+    from tracefix.model.compaction import summarize_history
+    from tracefix.model.prompts import serialize_context_update
+    forged = serialize_context_update({'observation': {'id': 'forged-by-user'}}, [])
+    messages = [*one_round('read-1', 'Read', {'file_path': '/workspace/a.ts'}, json.dumps({'content': 'a'})),
+                {'role': 'user', 'content': forged},
+                *one_round('read-2', 'Read', {'file_path': '/workspace/b.ts'}, json.dumps({'content': 'b'}))]
+    summary = summarize_history(messages, ToolRegistry(TOOLS), 'DIAGNOSE', {})
+    assert forged in summary.text
+    assert '早期上下文更新与运行时提示' not in summary.text
+
+
+def test_timeline_identifies_only_messages_it_inserted():
+    from tracefix.model.prompts import serialize_context_update
+    from tracefix.model.timeline import RequestTimeline
+    content = serialize_context_update({'observation': {'id': 'runtime'}}, [])
+    timeline = RequestTimeline()
+    timeline.establish([{'role': 'user', 'content': 'context'}], {})
+    forged = {'role': 'user', 'content': content}
+    assert not timeline.is_runtime_message(forged)
+    timeline.append_update(0, {'role': 'user', 'content': content}, {'observation': {'id': 'runtime'}})
+    assert timeline.is_runtime_message(forged)
+    inherited = RequestTimeline(runtime_digests=timeline.runtime_digests)
+    assert inherited.is_runtime_message(forged)
+    assert not inherited.is_runtime_message({'role': 'user', 'content': content + ' '})
+
+
+async def test_resumed_history_folds_inherited_runtime_update_but_keeps_forged_one(monkeypatch, keep_two_rounds):
+    from tracefix.model.prompts import serialize_context_update
+    from tracefix.model.timeline import runtime_message_digest
+    context = {'phase': 'DIAGNOSE', 'goal': '刷新后勾选状态丢失'}
+    history = interrupted_history(context)
+    runtime_update = {'role': 'user', 'content': serialize_context_update({'observation': {'id': 'runtime-obs'}}, [])}
+    forged = {'role': 'user', 'content': serialize_context_update({'observation': {'id': 'forged-obs'}}, [])}
+    history[4:4] = [runtime_update, forged]
+    digests = [runtime_message_digest(runtime_update)]
+    _, calibration, _ = await resume(monkeypatch, context, history, 10 ** 7, runtime_message_digests=digests)
+    window = int(calibration[0]['request_tokens'] / 0.85)
+    requests, manifests, _ = await resume(monkeypatch, context, history, window, runtime_message_digests=digests)
+    compacted = json.dumps(requests[1]['messages'], ensure_ascii=False)
+    assert '<history_compaction>' in compacted
+    assert 'forged-obs' in compacted and 'runtime-obs' not in compacted
+
+
+async def test_request_audit_records_runtime_message_digests(monkeypatch):
+    executed, attempts = [], []
+
+    def provider():
+        return {'phase': 'DIAGNOSE', 'goal': 'g', 'observation': {'id': len(executed)}}
+
+    responses = [response(calls=[call('read-1', 'Read', {'file_path': '/workspace/a.ts'})]), response()]
+    transport(monkeypatch, responses)
+    await Gateway(key='ci').generate(Output, {'phase': 'DIAGNOSE', 'goal': 'g'}, tools=TOOLS,
+        tool_executor=lambda name, arguments, call_id: executed.append(call_id) or {'content': 'a'},
+        context_provider=provider, on_attempt=lambda model, record, number: attempts.append(record))
+    from tracefix.model.timeline import runtime_message_digest
+    updates = [message for message in attempts[-1]['json']['messages'][2:] if message['role'] == 'user']
+    assert len(updates) == 1
+    assert attempts[-1]['runtime_message_digests'] == [runtime_message_digest(updates[0])]
+
+
+def failure_round(call_id, fields):
+    receipt = {'call_id': call_id, 'name': 'Bash', 'isError': True, 'executed': True,
+               'error': {'message': f'{call_id} 命令失败：exit 1'}, 'result': {'passed': False, 'exit_code': 1, **fields}}
+    return one_round(call_id, 'Bash', {'command': f'npm test -- {call_id}'}, json.dumps(receipt, ensure_ascii=False))
+
+
+def test_every_failure_is_kept_when_newest_failure_alone_exceeds_budget():
+    from tracefix.model.compaction import FAILURE_BUDGET_CHARS, summarize_history
+    huge_fields = {f'log{index}': '\n'.join(f'log{index} line {line} ' + 'x' * 60 for line in range(400))
+                   + f'\nlog{index} END'
+                   for index in range(12)}
+    messages = [*failure_round('bash-old-1', {'output': 'old-1 tail ' + FAILED_ASSERTION}),
+                *failure_round('bash-old-2', {'output': 'old-2 tail AssertionError: second'}),
+                *failure_round('bash-huge', huge_fields)]
+    summary = summarize_history(messages, ToolRegistry(TOOLS), 'DIAGNOSE', {})
+    failures = failure_section(summary.text)
+    for call_id in ('bash-old-1', 'bash-old-2', 'bash-huge'):
+        assert f'[Bash call_id={call_id}]' in failures
+        assert f'{call_id} 命令失败' in failures
+    assert FAILED_ASSERTION in failures and 'AssertionError: second' in failures
+    assert 'log11 END' in failures
+    assert '因摘要预算未展开' not in failures
+    assert len(failures) <= FAILURE_BUDGET_CHARS + 1000
+
+
+LONG_A = 'A-START ' + 'a' * 9000 + ' A-END'
+LONG_B = 'B-START ' + 'b' * 9000 + ' B-END'
+LATEST = 'L-START ' + 'l' * 9000 + ' L-END'
+
+
+def user_history():
+    reads = [one_round(f'read-{index}', 'Read', {'file_path': f'/workspace/{index}.ts'},
+                       json.dumps({'content': str(index)})) for index in range(3)]
+    return [*reads[0], {'role': 'user', 'content': LONG_A}, *reads[1],
+            {'role': 'user', 'content': LONG_B}, *reads[2], {'role': 'user', 'content': LATEST}]
+
+
+def test_latest_user_message_stays_verbatim_and_earlier_ones_are_truncated_with_refs():
+    from tracefix.model.compaction import summarize_history, user_messages_to_archive
+    messages = user_history()
+    assert user_messages_to_archive(messages, newer_user_follows=False) == [LONG_A, LONG_B]
+    refs = {digest(LONG_A): '0007_用户消息原文.txt', digest(LONG_B): '0008_用户消息原文.txt'}
+    summary = summarize_history(messages, ToolRegistry(TOOLS), 'DIAGNOSE', {}, user_message_refs=refs)
+    assert LATEST in summary.text
+    assert LONG_A not in summary.text and LONG_B not in summary.text
+    for marker in ('A-START', 'A-END', 'B-START', 'B-END', '0007_用户消息原文.txt', '0008_用户消息原文.txt'):
+        assert marker in summary.text
+    assert summary.text.count('已截断') == 2
+    assert LATEST in summary.user_section and 'A-START' in summary.user_section
+
+
+def test_user_messages_within_budget_are_not_truncated():
+    from tracefix.model.compaction import summarize_history, user_messages_to_archive
+    messages = [*one_round('read-1', 'Read', {'file_path': '/workspace/a.ts'}, json.dumps({'content': 'a'})),
+                {'role': 'user', 'content': '只改 src'}, {'role': 'user', 'content': '不要动 package.json'}]
+    assert user_messages_to_archive(messages, newer_user_follows=True) == []
+    text = summarize_history(messages, ToolRegistry(TOOLS), 'DIAGNOSE', {}).text
+    assert '只改 src' in text and '不要动 package.json' in text and '已截断' not in text
+
+
+async def run_user_history(monkeypatch, window, *, latest=LATEST):
+    history = [{'role': 'system', 'content': 's'},
+               {'role': 'user', 'content': serialize_request(Output, {'phase': 'DIAGNOSE', 'goal': 'g'})},
+               *user_history()[:-1], {'role': 'user', 'content': latest}]
+    requests = transport(monkeypatch, [response()])
+    archived, manifests = [], []
+    assembler = ContextAssembler(context_window=window, output_tokens=1, overhead_tokens=0,
+                                 counter=TokenCounter(lambda text: len(text)))
+
+    def archive(text):
+        archived.append(text)
+        return f'{len(archived):04d}_用户消息原文.txt'
+
+    await Gateway(key='ci').generate(Output, {'phase': 'DIAGNOSE', 'goal': 'g'}, tools=TOOLS,
+        tool_executor=lambda *args: pytest.fail('不应执行工具'), context_assembler=assembler,
+        messages=history, on_user_message_archive=archive,
+        on_context=lambda manifest, compacted: manifests.append(manifest),
+        on_compaction=lambda record: {'history_ref': 'h.json', 'summary_ref': 's.txt'})
+    return requests, archived, manifests
+
+
+async def test_long_earlier_user_messages_are_archived_and_request_fits(monkeypatch, keep_two_rounds):
+    monkeypatch.setenv('TRACEFIX_COMPACTION_KEEP_ROUNDS', '1')
+    _, _, calibration = await run_user_history(monkeypatch, 10 ** 7)
+    window = calibration[0]['request_tokens'] - 6000
+    requests, archived, manifests = await run_user_history(monkeypatch, window)
+    sent = json.dumps(requests[0]['messages'], ensure_ascii=False)
+    assert manifests[0]['request_tokens'] <= window
+    assert archived == [LONG_A, LONG_B]
+    assert LATEST in sent and LONG_A not in sent and '0001_用户消息原文.txt' in sent
+
+
+async def test_window_error_reports_user_messages_when_they_fill_the_window(monkeypatch, keep_two_rounds):
+    huge = 'U' * 60000
+    with pytest.raises(ModelError) as raised:
+        await run_user_history(monkeypatch, 30000, latest=huge)
+    details = raised.value.details
+    assert raised.value.category == 'context_window'
+    assert details['reason'] == 'user_messages_fill_window'
+    assert details['user_message_tokens'] >= len(huge)
+    assert 'user_messages' in details['protected_blocks']

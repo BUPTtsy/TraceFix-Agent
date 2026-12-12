@@ -49,12 +49,8 @@ RESULT_STATUS_FIELDS = ('passed', 'exit_code', 'is_error', 'isError', 'executed'
 STATUS_VALUE_CHARS = 200
 
 
-def failed_result(value) -> bool:
-    """失败、错误或未决结果；落盘索引的 failed 标记和历史压缩都按此判定。"""
-    if isinstance(value, list):
-        return any(failed_result(item) for item in value)
-    if not isinstance(value, dict):
-        return False
+def _failed_mapping(value: dict) -> bool:
+    """单层字典自身的失败、错误或未决标记，不检查子节点。"""
     if (value.get('error') or value.get('isError') or value.get('is_error') or value.get('failed') is True
             or value.get('passed') is False or value.get('executed') is False):
         return True
@@ -63,9 +59,24 @@ def failed_result(value) -> bool:
         if isinstance(status, str) and any(marker in status.casefold() for marker in UNRESOLVED_MARKERS):
             return True
     exit_code = value.get('exit_code')
-    if isinstance(exit_code, int) and not isinstance(exit_code, bool) and exit_code != 0:
-        return True
-    return any(failed_result(item) for item in value.values())
+    return isinstance(exit_code, int) and not isinstance(exit_code, bool) and exit_code != 0
+
+
+def failed_result(value) -> bool:
+    """失败、错误或未决结果；落盘索引的 failed 标记和历史压缩都按此判定。
+
+    用显式栈遍历嵌套结构，嵌套深度不受解释器递归上限影响。
+    """
+    pending = [value]
+    while pending:
+        current = pending.pop()
+        if isinstance(current, list):
+            pending.extend(current)
+        elif isinstance(current, dict):
+            if _failed_mapping(current):
+                return True
+            pending.extend(current.values())
+    return False
 
 
 def result_status(value) -> dict:
@@ -87,17 +98,31 @@ def _wrap(line: str) -> list[str]:
     return [line[start:start + WRAP_LINE_CHARS] for start in range(0, len(line), WRAP_LINE_CHARS)]
 
 
+def _section_placeholder(path: str, text: str) -> str:
+    return f'<见下方分节 {path}，共 {len(text.splitlines())} 行>'
+
+
 def _extract_sections(value, path: str, sections: list):
-    """把多行字符串字段替换为占位并单独成节，命令输出和源码保留原始行。"""
-    if isinstance(value, str) and '\n' in value:
-        sections.append((path, value))
-        return f'<见下方分节 {path}，共 {len(value.splitlines())} 行>'
-    if isinstance(value, dict):
-        return {key: _extract_sections(item, f'{path}.{key}', sections) for key, item in value.items()}
-    if isinstance(value, list):
-        return [_extract_sections(item, f'{path}[{position}]', sections)
-                for position, item in enumerate(value)]
-    return value
+    """把多行字符串字段替换为占位并单独成节，命令输出和源码保留原始行。
+
+    用显式栈按文档顺序遍历并浅复制容器，不修改原值，嵌套深度不受递归上限影响。
+    """
+    root = [value]
+    pending = [(root, 0, path)]
+    while pending:
+        container, key, item_path = pending.pop()
+        item = container[key]
+        if isinstance(item, str) and '\n' in item:
+            sections.append((item_path, item))
+            container[key] = _section_placeholder(item_path, item)
+        elif isinstance(item, dict):
+            container[key] = copied = dict(item)
+            pending.extend((copied, child, f'{item_path}.{child}') for child in reversed(list(copied)))
+        elif isinstance(item, list):
+            container[key] = copied = list(item)
+            pending.extend((copied, position, f'{item_path}[{position}]')
+                           for position in reversed(range(len(copied))))
+    return root[0]
 
 
 def render_result_file(value) -> str:
@@ -129,10 +154,25 @@ def _preview(lines: list[str], head_lines: int, tail_lines: int) -> dict:
             'omitted_lines': len(lines) - head_count - tail_count}
 
 
+def _binding_value(value) -> str:
+    return value or UNSET_VERSION
+
+
 def versioned_result_file(text: str, state) -> dict:
     """结果文件连同写入时的 Run 版本一起存档；补丁、源码或环境变化后读取会被拒绝。"""
-    binding = {field: getattr(state, field, None) or UNSET_VERSION for field in RESULT_BINDING_FIELDS}
+    binding = {field: _binding_value(getattr(state, field, None)) for field in RESULT_BINDING_FIELDS}
     return {'kind': RESULT_FILE_KIND, 'binding': binding, RESULT_TEXT_CHANNEL: text}
+
+
+def result_file_mismatch(record: dict, current: dict) -> str | None:
+    """结果文件的版本绑定双向严格比对：任一字段不同（含有值↔unset）即不适用，返回失配原因。"""
+    if not isinstance(record, dict) or record.get('kind') != RESULT_FILE_KIND:
+        return None
+    written = record.get('binding') if isinstance(record.get('binding'), dict) else {}
+    for field in RESULT_BINDING_FIELDS:
+        if _binding_value(written.get(field)) != _binding_value(current.get(field)):
+            return 'version_mismatch:' + field
+    return None
 
 
 @dataclass(frozen=True)

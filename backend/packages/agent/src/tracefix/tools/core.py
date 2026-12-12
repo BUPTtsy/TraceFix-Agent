@@ -113,6 +113,15 @@ class ToolSpec:
     rereadable: bool = False
 
     def __post_init__(self):
+        # 校验按固定顺序分组进行；多处不合法时报告的首个错误与拆分前一致。
+        self._check_identity()
+        self._check_input_model()
+        self._check_execution()
+        self._check_side_effects()
+        self._check_output_model()
+        self._check_metadata()
+
+    def _check_identity(self):
         # 保留旧版第三个位置参数作为并行标记的调用兼容性。
         if type(self.output_limit_tokens) is bool:
             object.__setattr__(self, 'parallel_safe', self.output_limit_tokens)
@@ -124,6 +133,8 @@ class ToolSpec:
         if (restricted_name in {'git.push', 'git_push', 'shell', 'exec', 'create_pr', 'github.create_pr'}
                 or restricted_name.startswith(('shell.', 'shell_', 'exec.', 'git.push.', 'github.create_pr.'))):
             raise ValueError('禁止向模型注册发布或任意命令工具')
+
+    def _check_input_model(self):
         if isinstance(self.input_model, dict):
             jsonschema.Draft202012Validator.check_schema(self.input_model)
             if (self.input_model.get('type') != 'object'
@@ -133,6 +144,8 @@ class ToolSpec:
         elif (not isinstance(self.input_model, type) or not issubclass(self.input_model, BaseModel)
               or self.input_model.model_config.get('extra') != 'forbid'):
             raise ValueError('工具输入模型必须禁止额外字段')
+
+    def _check_execution(self):
         if type(self.output_limit_tokens) is not int or self.output_limit_tokens < 1:
             raise ValueError('工具结果 token 上限必须为正整数')
         if self.side_effect not in {'none', 'read', 'write', 'external'}:
@@ -148,6 +161,8 @@ class ToolSpec:
             raise ValueError('工具超时必须为有限正数')
         if type(self.parallel_safe) is not bool or type(self.submission) is not bool:
             raise ValueError('工具并行和提交标记必须为布尔值')
+
+    def _check_side_effects(self):
         if self.side_effect in {'write', 'external'}:
             # 副作用操作必须声明幂等键并串行执行，防止重试或并发重复写入。
             if not callable(self.idempotency_key):
@@ -160,17 +175,22 @@ class ToolSpec:
                 not isinstance(self.submission_schema, type) or
                 not issubclass(self.submission_schema, BaseModel)):
             raise ValueError('提交输出模型无效')
-        if self.output_model is not None:
-            if isinstance(self.output_model, dict):
-                jsonschema.Draft202012Validator.check_schema(self.output_model)
-                if (self.output_model.get('type') != 'object'
-                        or self.output_model.get('additionalProperties') is not False):
-                    raise ValueError('工具输出 schema 必须为禁止额外字段的对象')
-                object.__setattr__(self, 'output_model', copy.deepcopy(self.output_model))
-            elif (not isinstance(self.output_model, type)
-                  or not issubclass(self.output_model, BaseModel)
-                  or self.output_model.model_config.get('extra') != 'forbid'):
-                raise ValueError('工具输出模型必须禁止额外字段')
+
+    def _check_output_model(self):
+        if self.output_model is None:
+            return
+        if isinstance(self.output_model, dict):
+            jsonschema.Draft202012Validator.check_schema(self.output_model)
+            if (self.output_model.get('type') != 'object'
+                    or self.output_model.get('additionalProperties') is not False):
+                raise ValueError('工具输出 schema 必须为禁止额外字段的对象')
+            object.__setattr__(self, 'output_model', copy.deepcopy(self.output_model))
+        elif (not isinstance(self.output_model, type)
+              or not issubclass(self.output_model, BaseModel)
+              or self.output_model.model_config.get('extra') != 'forbid'):
+            raise ValueError('工具输出模型必须禁止额外字段')
+
+    def _check_metadata(self):
         if (not isinstance(self.aliases, tuple)
                 or any(not isinstance(alias, str) or not re.fullmatch(r'[A-Za-z0-9_.-]{1,128}', alias)
                        for alias in self.aliases)
@@ -184,7 +204,6 @@ class ToolSpec:
             raise ValueError('工具可重读标记必须为布尔值')
         if self.rereadable and (self.side_effect not in {'none', 'read'} or self.submission):
             raise ValueError('只有无副作用的读取工具可以声明为可重读')
-
     @property
     def parameters(self):
         return (copy.deepcopy(self.input_model) if isinstance(self.input_model, dict)

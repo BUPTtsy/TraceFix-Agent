@@ -1657,6 +1657,8 @@ class Engine:
                         validation['messages'] = history
                         validation['preserve_resumed_request'] = True
                         validation['initial_tool_round'] = request.get('tool_round', 0)
+                        # 原请求登记的运行时插入消息；缺失（旧审计）时全部按真实用户消息保留。
+                        validation['runtime_message_digests'] = request.get('runtime_message_digests') or []
                         if getattr(selected_model, 'supports_tool_history_projection', False):
                             restored_refs = {}
                             for message in history:
@@ -1716,7 +1718,9 @@ class Engine:
         if getattr(selected_model, 'supports_context_assembler', False):
             # Gateway 支持时由其在每个 attempt 内重新组装，覆盖重试和工具多轮的新上下文。
             generation_kwargs.update(context_assembler=self.assembler, on_context=context_record,
-                                     on_compaction=lambda record: self.record_history_compaction(s, record))
+                                     on_compaction=lambda record: self.record_history_compaction(s, record),
+                                     on_user_message_archive=lambda text: self.put(s, text, 'txt',
+                                                                                   name='用户消息原文'))
         else:
             assembly = self.assembler.assemble(ctx)
             ctx = assembly.context

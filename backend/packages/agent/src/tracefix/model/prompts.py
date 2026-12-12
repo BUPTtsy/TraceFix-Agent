@@ -56,17 +56,6 @@ def serialize_context_update(changed, removed):
     return json.dumps({CONTEXT_UPDATE_KEY: update}, ensure_ascii=False)
 
 
-def is_context_update(content) -> bool:
-    """运行时追加的上下文更新消息（非用户输入）；历史压缩时可折叠。"""
-    if not isinstance(content, str) or not content.lstrip().startswith('{'):
-        return False
-    try:
-        message = json.loads(content)
-    except ValueError:
-        return False
-    return isinstance(message, dict) and set(message) == {CONTEXT_UPDATE_KEY}
-
-
 def system_instructions(schema, context, *, agent_instructions=None):
     text = POLICY + COMMON
     if agent_instructions:
