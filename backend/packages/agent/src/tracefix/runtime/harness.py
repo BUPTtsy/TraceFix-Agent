@@ -25,10 +25,13 @@ from tracefix.storage.harness import HarnessConflict
 
 HARNESS_VERSION = 'harness/1'
 POLICY_VERSION = 'repair/1'
-# 已接纳增量 lineage 条目：回执定位 + 交接与遗留项（供最终报告与下一增量使用）。
-LINEAGE_KEYS = ('run_id', 'ref', 'commit', 'handoff_ref', 'unresolved')
+# 已接纳增量 lineage 条目：回执定位 + 交接与建议性遗留事项 follow_ups（供最终报告与下一增量使用）；
+# 阻塞项 unresolved 非空的交接不会被接纳，因此不进入 lineage。
+LINEAGE_KEYS = ('run_id', 'ref', 'commit', 'handoff_ref', 'follow_ups')
 # 宿主反馈登记新调用的意图状态：pending 表示反馈引用已落盘、调用可能尚未分配。
 FEEDBACK_PENDING, FEEDBACK_ALLOCATED = 'pending', 'allocated'
+# 纠偏宿主记录状态：deferred 等待执行封存与候选绑定，applied 已生效（重入时据此恢复宽限标记）。
+CORRECTION_DEFERRED, CORRECTION_APPLIED = 'deferred', 'applied'
 # 候选导出首版只接纳 create/modify，删除或改名会使整个候选被拒，需在执行前告知模型。
 SDK_SYSTEM_PROMPT = ('按冻结目标执行。无法继续时报告 blocker；不得提问或更改验收。'
     '不得删除、移动或重命名已有文件（含 Bash 的 rm/mv/git mv），否则整个候选会被拒绝；'
@@ -987,7 +990,7 @@ class HarnessRuntime:
         state, execution, result = await self._execute(engine, state, 'coder', build)
         host = self._read(state)
         info = host['executions'][execution.execution_id]
-        self._report_unresolved(engine, state, host, execution, result)
+        self._report_follow_ups(engine, state, host, execution, result)
         sdk_workspace = SDKWorkspace.load(Path(info['directory']), engine.workspace)
         # state.rule_refs 是规则快照引用对象；SDK 候选由宿主按实际差异生成，不声明引用了哪些规则。
         proposal = export_candidate_safely(export_candidate, sdk_workspace, engine.workspace,
@@ -1065,10 +1068,11 @@ class HarnessRuntime:
             'rule_refs': state.rule_refs, 'feedback': feedback, **coder_context(engine, state),
             **self._strategy_context(engine, state)}
         if values['failed_candidates'] or values.get('loop_warning'):
-            instruction += ('failed_candidates 列出本增量已验证失败或被放弃的方案（patch_hash 与失败原因），'
-                '不得再次提交相同方案，必须换一种方案；loop_warning 表示宿主检测到无进展并已纠偏。')
+            instruction += ('failed_candidates 列出本增量已验证失败（verdict=verified_failed）或因纠偏放弃'
+                '（verdict=abandoned）的方案（patch_hash 与原因），不得再次提交相同方案，必须换一种方案；'
+                'loop_warning 表示宿主检测到无进展并已纠偏。')
         if values.get('previous_handoff'):
-            instruction += 'previous_handoff 是上一增量的交接，先核对其中的 unresolved 遗留项。'
+            instruction += 'previous_handoff 是上一增量的交接，先核对其中的 follow_ups 遗留事项。'
         # 图谱随 prompt 冻结，重放不再查询；ref 只供审计，不进入 evidence_refs。
         code_map = await asyncio.to_thread(build_code_map, engine, state, item, feedback)
         values['code_map'] = code_map
@@ -1091,8 +1095,9 @@ class HarnessRuntime:
     def _strategy_context(self, engine, state):
         from tracefix.runtime.harness_feedback import correction_context, failed_candidates_context
 
-        values = {'failed_candidates': failed_candidates_context(state)}
-        warning = correction_context(state)
+        secrets = credential_values(self.config)
+        values = {'failed_candidates': failed_candidates_context(state, secrets)}
+        warning = correction_context(state, secrets)
         if warning:
             values['loop_warning'] = warning
         previous = self._previous_handoff(engine, state)
@@ -1114,16 +1119,16 @@ class HarnessRuntime:
         handoff = engine.artifacts.json(state.scope_id, previous.run_id, previous.handoff_ref)
         return handoff_context(previous, handoff, credential_values(self.config))
 
-    def _report_unresolved(self, engine, state, host, execution, result):
-        """编码 agent 自报的未决项写入事件；接纳时再写入交接与报告。"""
+    def _report_follow_ups(self, engine, state, host, execution, result):
+        """编码 agent 自报的遗留事项（SDK 结果的 unresolved 字段）是建议项：写入事件，接纳时进入交接 follow_ups 与报告。"""
         from tracefix.runtime.harness_feedback import clean_values
 
         entry = host['executions'][execution.execution_id]
-        if not result.unresolved or entry.get('unresolved_reported'):
+        if not result.unresolved or entry.get('follow_ups_reported'):
             return
-        engine.event(state, 'harness.coder.unresolved', {'execution_id': execution.execution_id,
-            'unresolved': clean_values(result.unresolved, credential_values(self.config))})
-        entry['unresolved_reported'] = True
+        engine.event(state, 'harness.coder.follow_ups', {'execution_id': execution.execution_id,
+            'follow_ups': clean_values(result.unresolved, credential_values(self.config))})
+        entry['follow_ups_reported'] = True
         self._write(state, host)
 
     def _failure_artifact(self, engine, state):
@@ -1132,18 +1137,27 @@ class HarnessRuntime:
         failure = failure_digest(engine, state, secrets=credential_values(self.config))
         return failure, engine.put(state, failure, name='候选失败摘要')
 
-    def _record_signature(self, engine, state, session, execution, *, verification_ref, failure_ref,
-                          failure, reason):
-        """登记本 Job 内已失败的候选签名；纯环境门禁失败（无失败检查）不算候选失败。"""
-        from tracefix.runtime.harness_feedback import candidate_signature, find_signature
+    def _candidate_identity(self, state):
+        from tracefix.runtime.harness_feedback import candidate_identity
 
-        if not state.patch_hash or find_signature(state, state.patch_hash, session.session_id):
+        session = self.session(state)
+        item = self.store.get_work_item(session.harness_task_id, scope_id=state.scope_id)
+        return candidate_identity(state, harness_task_id=session.harness_task_id,
+            input_commit=session.input_commit, acceptance_refs=item.acceptance_refs)
+
+    def _record_signature(self, engine, state, intent, *, reason, verdict):
+        """按反馈意图登记本 Job 内的失败/放弃候选签名（幂等）；纯环境门禁失败（无失败检查）不算候选失败。"""
+        from tracefix.runtime.harness_feedback import VERDICT_VERIFIED_FAILED, candidate_signature, find_signature
+
+        identity = self._candidate_identity(state)
+        if not state.patch_hash or find_signature(state, identity, verdict) is not None:
             return state
-        if reason == 'verification_failed' and not failure['failed_checks']:
+        failure = engine.get(state, intent['failure_ref'])
+        if verdict == VERDICT_VERIFIED_FAILED and not failure['failed_checks']:
             return state
-        entry = candidate_signature(state, harness_task_id=session.harness_task_id,
-            session_id=session.session_id, execution_id=execution.execution_id,
-            verification_ref=verification_ref, failure_ref=failure_ref, failure=failure, reason=reason)
+        entry = candidate_signature(identity, session_id=self.session(state).session_id,
+            execution_id=intent['execution_id'], verification_ref=intent['verification_ref'],
+            failure_ref=intent['failure_ref'], failure=failure, reason=reason, verdict=verdict)
         return engine.changed(state, failed_candidate_signatures=state.failed_candidate_signatures + [entry])
 
     def _issue_feedback(self, engine, state, execution, *, verification_ref, candidate_commit, reason,
@@ -1187,11 +1201,10 @@ class HarnessRuntime:
             f'feedback_ref={intent["feedback_ref"]}')
 
     def replay_failed_candidate(self, engine, state):
-        """候选 patch_hash 命中本 Job 已失败签名时回放缓存失败结果，不再完整重验。"""
+        """候选命中本 Job 已验证失败的签名（同补丁、同输入、同环境、同验收集合）时回放缓存失败结果，不再完整重验。"""
         from tracefix.runtime.harness_feedback import find_signature, settle_correction
 
-        session = self.session(state)
-        signature = find_signature(state, state.patch_hash, session.session_id)
+        signature = find_signature(state, self._candidate_identity(state))
         if signature is None or signature['execution_id'] == state.sdk_execution_id:
             return None
 
@@ -1216,31 +1229,29 @@ class HarnessRuntime:
         return engine.output(engine.changed(state, phase=Phase.DIAGNOSE, harness_stage='coding'), 'prelude')
 
     def _apply_strategy_correction(self, engine, state):
-        """correct_strategy 后不复用已冻结调用：经宿主反馈登记新 invocation，prompt 重建并带上纠偏上下文。"""
-        from tracefix.runtime.harness_feedback import CORRECTION_AWAITING, active_correction, mark_correction
+        """correct_strategy 后不复用已冻结调用：经宿主反馈登记新 invocation，prompt 重建并带上纠偏上下文。
+
+        宿主记录 strategy_corrections 是纠偏的持久状态：deferred 保留待处理，执行封存且候选绑定后再生效；
+        applied 后重入时若 Run 状态缺少宽限标记，从宿主记录恢复。"""
+        from tracefix.runtime.harness_feedback import active_correction
 
         correction = active_correction(state)
         if correction is None:
             return state
         host = self._read(state)
-        recorded = host.setdefault('strategy_corrections', {}).get(correction['key'])
-        if recorded is not None and recorded.get('consumed'):
-            return state
-        session = self.session(state)
-        if recorded is None:
-            mode, execution = self._correction_mode(host, session)
-            if mode != 'new_invocation':
-                return self._note_correction(engine, state, host, correction, mode)
-            state, recorded = self._correction_feedback(engine, state, session, execution, host, correction['key'])
-        # 反馈引用先落宿主记录再登记调用：崩溃重入时按 session.feedback_ref 判定是否已登记，不重复分配。
-        if session.feedback_ref != recorded['feedback_ref']:
-            self.store.allocate_invocation(session.session_id, scope_id=state.scope_id,
-                expected_revision=session.revision, feedback_ref=recorded['feedback_ref'])
-        recorded['consumed'] = True
-        self._write(state, host)
-        engine.event(state, 'harness.strategy.corrected', {'mode': 'new_invocation',
-            'feedback_ref': recorded['feedback_ref'], 'previous_execution_id': recorded['execution_id']})
-        return engine.changed(state, recovery_episodes=mark_correction(state, correction['index'], CORRECTION_AWAITING))
+        record = host.setdefault('strategy_corrections', {}).get(correction['key'], {})
+        if record.get('status') == CORRECTION_APPLIED:
+            return self._restore_correction_grace(engine, state, correction)
+        intent_key = 'correction:' + correction['key']
+        # 已持久化登记意图说明上次已判定为新调用，重入时沿用，不再按（可能已变化的）调用号重新判定。
+        mode, execution = (('new_invocation', None) if intent_key in host.get('feedback_intents', {})
+                           else self._correction_mode(host, self.session(state)))
+        if mode.startswith('deferred'):
+            return self._defer_correction(engine, state, host, correction, mode, record)
+        intent = None
+        if mode == 'new_invocation':
+            state, intent = self._correction_invocation(engine, state, intent_key, execution)
+        return self._record_correction(engine, state, correction, mode, intent)
 
     def _correction_mode(self, host, session):
         invocation = f'{session.session_id}:coder:{session.invocation_no}'
@@ -1255,34 +1266,58 @@ class HarnessRuntime:
             return 'deferred_unbound_candidate', None
         return 'new_invocation', execution
 
-    def _note_correction(self, engine, state, host, correction, mode):
+    def _defer_correction(self, engine, state, host, correction, mode, record):
+        """条件未满足时保留待处理纠偏（不标记已消费），下次进入编码时重新判定。"""
+        if record.get('status') == CORRECTION_DEFERRED and record.get('mode') == mode:
+            return state
+        host['strategy_corrections'][correction['key']] = {'status': CORRECTION_DEFERRED, 'mode': mode}
+        self._write(state, host)
+        engine.event(state, 'harness.strategy.correction_deferred', {'mode': mode, 'feedback_ref': None})
+        return state
+
+    def _record_correction(self, engine, state, correction, mode, intent):
         from tracefix.runtime.harness_feedback import CORRECTION_AWAITING, mark_correction
 
-        host['strategy_corrections'][correction['key']] = {'feedback_ref': None, 'mode': mode, 'consumed': True}
+        host = self._read(state)
+        feedback_ref = intent['feedback_ref'] if intent else None
+        host.setdefault('strategy_corrections', {})[correction['key']] = {'status': CORRECTION_APPLIED,
+            'mode': mode, 'feedback_ref': feedback_ref}
         self._write(state, host)
-        kind = 'harness.strategy.corrected' if mode == 'fresh_invocation' else 'harness.strategy.correction_deferred'
-        engine.event(state, kind, {'mode': mode, 'feedback_ref': None})
-        if mode != 'fresh_invocation':
+        engine.event(state, 'harness.strategy.corrected', {'mode': mode, 'feedback_ref': feedback_ref,
+            'previous_execution_id': intent['execution_id'] if intent else None})
+        return engine.changed(state, recovery_episodes=mark_correction(state, correction['index'], CORRECTION_AWAITING))
+
+    @staticmethod
+    def _restore_correction_grace(engine, state, correction):
+        """宿主记录已生效而 Run 状态缺少宽限标记（落盘后、状态保存前崩溃）：从宿主记录恢复"等待裁决"。"""
+        from tracefix.runtime.harness_feedback import CORRECTION_AWAITING, mark_correction
+
+        if correction['entry'].get('harness_correction'):
             return state
         return engine.changed(state, recovery_episodes=mark_correction(state, correction['index'], CORRECTION_AWAITING))
 
-    def _correction_feedback(self, engine, state, session, execution, host, key):
-        item = self.store.get_work_item(session.harness_task_id, scope_id=state.scope_id)
-        candidate_commit = engine.workspace.head()
-        record = self.verification_record(engine, state, candidate_commit=candidate_commit, passed=False,
-            acceptance_refs=item.acceptance_refs, require_commands=False)
-        verification_ref = engine.put(state, record.model_dump(mode='json'), name='纠偏中止候选验收')
-        failure, failure_ref = self._failure_artifact(engine, state)
-        if session.patch_hash == state.patch_hash:
-            state = self._record_signature(engine, state, session, execution, verification_ref=verification_ref,
-                failure_ref=failure_ref, failure=failure, reason='strategy_correction')
-        feedback_ref = self._issue_feedback(engine, state, execution, verification_ref=verification_ref,
-            candidate_commit=candidate_commit, reason='strategy_correction', failure_ref=failure_ref,
-            summary='宿主检测到无进展并触发纠偏：放弃当前方案并换一种方案；failed_candidates 列出已失败的方案')
-        recorded = {'feedback_ref': feedback_ref, 'execution_id': execution.execution_id, 'consumed': False}
-        host['strategy_corrections'][key] = recorded
-        self._write(state, host)
-        return state, recorded
+    def _correction_invocation(self, engine, state, intent_key, execution):
+        """纠偏中止当前候选并登记新调用；中止的候选未经完整验证，只记为 abandoned，不参与重复回放。"""
+        from tracefix.runtime.harness_feedback import VERDICT_ABANDONED
+
+        def issue(session):
+            item = self.store.get_work_item(session.harness_task_id, scope_id=state.scope_id)
+            candidate_commit = engine.workspace.head()
+            record = self.verification_record(engine, state, candidate_commit=candidate_commit, passed=False,
+                acceptance_refs=item.acceptance_refs, require_commands=False)
+            verification_ref = engine.put(state, record.model_dump(mode='json'), name='纠偏中止候选验收')
+            _, failure_ref = self._failure_artifact(engine, state)
+            feedback_ref = self._issue_feedback(engine, state, execution, verification_ref=verification_ref,
+                candidate_commit=candidate_commit, reason='strategy_correction', failure_ref=failure_ref,
+                summary='宿主检测到无进展并触发纠偏：放弃当前方案并换一种方案；failed_candidates 列出已失败的方案')
+            return {'feedback_ref': feedback_ref, 'verification_ref': verification_ref, 'failure_ref': failure_ref,
+                    'execution_id': execution.execution_id, 'candidate_patch': session.patch_hash}
+
+        intent, _ = self._feedback_invocation(engine, state, intent_key, issue)
+        if intent['candidate_patch'] == state.patch_hash:
+            state = self._record_signature(engine, state, intent, reason='strategy_correction',
+                                           verdict=VERDICT_ABANDONED)
+        return state, intent
 
     def bind_candidate(self, engine, state):
         session = self.session(state)
@@ -1368,7 +1403,7 @@ class HarnessRuntime:
             target_commit=target_commit)
 
     def failed_feedback(self, engine, state):
-        from tracefix.runtime.harness_feedback import settle_correction
+        from tracefix.runtime.harness_feedback import VERDICT_VERIFIED_FAILED, settle_correction
 
         execution = self.store.get_execution(state.sdk_execution_id, scope_id=state.scope_id)
 
@@ -1390,10 +1425,8 @@ class HarnessRuntime:
         key = digest({'execution': execution.execution_id, 'patch': state.patch_hash,
             'validation': state.validation_refs, 'checks': state.check_result_refs})
         intent, registered = self._feedback_invocation(engine, state, key, issue)
-        # 重入时节点入口状态不含上次登记的签名：按持久化意图中的引用幂等补登。
-        state = self._record_signature(engine, state, self.session(state), execution,
-            verification_ref=intent['verification_ref'], failure_ref=intent['failure_ref'],
-            failure=engine.get(state, intent['failure_ref']), reason='verification_failed')
+        state = self._record_signature(engine, state, intent, reason='verification_failed',
+                                       verdict=VERDICT_VERIFIED_FAILED)
         state = settle_correction(engine, state)
         if registered:
             engine.event(state, 'harness.gate.decided', {'passed': False, 'feedback_ref': intent['feedback_ref']})
@@ -1449,7 +1482,7 @@ class HarnessRuntime:
         receipt_ref = engine.put(state, receipt.model_dump(mode='json'), name='已验收提交回执')
         host['pending_accept'] = {'run_id': state.run_id, 'ref': receipt_ref,
             'commit': candidate_commit, 'session_id': session.session_id,
-            'handoff_ref': handoff_ref, 'unresolved': details['unresolved']}
+            'handoff_ref': handoff_ref, 'follow_ups': details['follow_ups']}
         self._write(state, host)
         self.store.accept_increment(session.session_id, session.revision, verification_ref,
             candidate_commit, handoff_ref, scope_id=state.scope_id,
@@ -1458,20 +1491,21 @@ class HarnessRuntime:
         host.pop('pending_accept', None)
         self._write(state, host)
         engine.event(state, 'harness.increment.accepted', {'candidate_commit': candidate_commit,
-            'handoff_ref': handoff_ref, 'revision_ref': receipt_ref, 'unresolved': details['unresolved']})
+            'handoff_ref': handoff_ref, 'revision_ref': receipt_ref, 'follow_ups': details['follow_ups']})
         return engine.output(state, 'harness_claim')
 
     def _handoff_details(self, engine, state, item):
         from tracefix.runtime.harness_feedback import handoff_details
 
-        coder_unresolved = []
+        # 走到接纳说明宿主验证已通过：coder 自报的未决项（SDK 结果 unresolved 字段）只作建议性 follow_ups。
+        coder_follow_ups = []
         execution = (self.store.get_execution(state.sdk_execution_id, scope_id=state.scope_id)
                      if state.sdk_execution_id else None)
         if execution is not None and execution.result_ref:
-            coder_unresolved = ExecutionResult.model_validate(engine.get(state, execution.result_ref)).unresolved
+            coder_follow_ups = ExecutionResult.model_validate(engine.get(state, execution.result_ref)).unresolved
         pending = [work.title for work in self.store.list_work_items(state.harness_job_id, scope_id=state.scope_id)
                    if work.status != 'VERIFIED' and work.harness_task_id != item.harness_task_id]
-        return handoff_details(engine, state, coder_unresolved=coder_unresolved, pending_titles=pending,
+        return handoff_details(engine, state, coder_follow_ups=coder_follow_ups, pending_titles=pending,
                                secrets=credential_values(self.config))
 
     def _recover_lineage(self, engine, state, session):

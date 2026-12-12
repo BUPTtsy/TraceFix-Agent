@@ -96,7 +96,7 @@ def coder(ledger, *, two=False):
     return ledger.allocate_invocation(session.session_id, scope_id='scope', expected_revision=session.revision)
 
 
-def candidate(ledger, **verification_updates):
+def candidate(ledger, handoff_updates=None, **verification_updates):
     session = coder(ledger)
     session = ledger.bind_candidate(session.session_id, scope_id='scope', expected_revision=session.revision,
         owner='owner', owner_epoch=session.owner_epoch, source_manifest='source', patch_hash='patch',
@@ -112,7 +112,8 @@ def candidate(ledger, **verification_updates):
     record = record.model_copy(update=verification_updates)
     verification_ref = ledger.artifacts.put('scope', session.run_id, record.model_dump())
     handoff = SessionHandoff(**identity, input_commit=session.input_commit, candidate_commit='b' * 40,
-        source_manifest='source', patch_hash='patch', environment_digest='env', verification_ref=verification_ref)
+        source_manifest='source', patch_hash='patch', environment_digest='env', verification_ref=verification_ref,
+        **(handoff_updates or {}))
     handoff_ref = ledger.artifacts.put('scope', session.run_id, handoff.model_dump())
     return session, verification_ref, handoff_ref
 
@@ -171,6 +172,22 @@ def test_forged_verification_never_advances(ledger, changes):
         accept(ledger, session, verification_ref, handoff_ref)
     assert ledger.get_job('job', scope_id='scope').accepted_commit == 'a' * 40
     assert ledger.get_work_item('one', scope_id='scope').status == 'CANDIDATE'
+
+
+def test_handoff_blocking_unresolved_rejects_acceptance_but_follow_ups_do_not(ledger):
+    """unresolved 是阻塞项（宿主验证失败项），非空拒绝接纳；follow_ups 是建议项，不阻断。"""
+    session, verification_ref, handoff_ref = candidate(ledger, handoff_updates={'unresolved': ['原问题断言仍失败']})
+    with pytest.raises(HarnessConflict):
+        accept(ledger, session, verification_ref, handoff_ref)
+    assert ledger.get_work_item('one', scope_id='scope').status == 'CANDIDATE'
+    identity = dict(scope_id='scope', job_id='job', session_id=session.session_id, run_id=session.run_id)
+    advisory = SessionHandoff(**identity, input_commit=session.input_commit, candidate_commit='b' * 40,
+        source_manifest='source', patch_hash='patch', environment_digest='env', verification_ref=verification_ref,
+        follow_ups=['补充边界单测'])
+    advisory_ref = ledger.artifacts.put('scope', session.run_id, advisory.model_dump())
+    session = ledger.get_session(session.session_id, scope_id='scope')
+    accept(ledger, session, verification_ref, advisory_ref)
+    assert ledger.get_work_item('one', scope_id='scope').status == 'VERIFIED'
 
 
 def test_damaged_or_wrong_scope_artifact_is_rejected(ledger):

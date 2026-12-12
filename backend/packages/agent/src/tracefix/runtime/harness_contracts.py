@@ -210,7 +210,10 @@ class SessionHandoff(ArtifactIdentity):
     patch_hash: str
     verification_ref: str
     completed: list[str] = Field(default_factory=list)
+    # 阻塞项：宿主验证仍失败的项；非空时 accept_increment 拒绝接纳。
     unresolved: list[str] = Field(default_factory=list)
+    # 建议项：宿主验证通过时编码 agent 自报的遗留事项；不阻断接纳，注入下一增量上下文并写入报告。
+    follow_ups: list[str] = Field(default_factory=list)
     failed_attempt_refs: list[str] = Field(default_factory=list)
     next_steps: list[str] = Field(default_factory=list)
     environment_digest: str

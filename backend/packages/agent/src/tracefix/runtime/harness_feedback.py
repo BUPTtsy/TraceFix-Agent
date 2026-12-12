@@ -1,7 +1,7 @@
 """Harness 反馈闭环：失败证据摘要、失败候选签名、增量交接与纠偏上下文。
 
-注入编码 agent 的文本一律先经 sanitize/scrub 与 SDK 凭据原值清洗，再按字符预算裁剪；
-预算口径与 coder_evidence 的 EVIDENCE_* 一致（按字符计）。
+注入编码 agent 的文本一律先经 sanitize/scrub 与 SDK 凭据原值清洗，再按预算裁剪；
+各段预算是硬上限，按最终 JSON 序列化长度（ensure_ascii=False，含键名、引号与转义）计。
 """
 from __future__ import annotations
 
@@ -16,15 +16,29 @@ FEEDBACK_TOTAL = 12000
 FEEDBACK_CHECK_LIMIT = 2400
 FEEDBACK_MIN_ENTRY = 300
 FEEDBACK_DIFF_LIMIT = 3000
+FEEDBACK_NAME_LIMIT = 200
+FEEDBACK_REFS_LIMIT = 6
+PASSED_SUMMARY_LIMIT = 800
+# 列表追加一项时的分隔符（", "）长度。
+LIST_SEPARATOR = 2
 # 单项失败检查内各字段占 FEEDBACK_CHECK_LIMIT 的份额；失败断言/错误消息最重要。
 FEEDBACK_FIELD_SHARES = {'message': 0.4, 'expected': 0.15, 'actual': 0.15, 'console': 0.15, 'network': 0.15}
 HANDOFF_TOTAL = 4000
 HANDOFF_ITEM_LIMIT = 300
 HANDOFF_PENDING_LIMIT = 5
 FAILED_CANDIDATES_LIMIT = 8
+FAILED_CANDIDATES_TOTAL = 2400
+LOOP_WARNING_TOTAL = 1200
+LOOP_TEXT_LIMIT = 300
+LOOP_SIGNALS_LIMIT = 5
+SIGNAL_TEXT_LIMIT = 60
+SIGNAL_KEYS = ('kind', 'steps', 'count', 'period')
 SIGNATURE_CHECKS_LIMIT = 5
 SIGNATURE_LINE_LIMIT = 200
 REDACTED = '[REDACTED]'
+TRUNCATION_MARK = '…[截断]…'
+# 失败候选裁决：只有宿主完整验证失败的候选参与重复回放；纠偏中止的候选未经验证，只记为放弃。
+VERDICT_VERIFIED_FAILED, VERDICT_ABANDONED = 'verified_failed', 'abandoned'
 CORRECTION_AWAITING, CORRECTION_SETTLED = 'awaiting_verdict', 'settled'
 CHECK_LABELS = {'static': '静态检查', 'unit': '单元测试', 'build': '构建', 'health': '健康检查',
                 'original': '原问题重测', 'regression': '回归测试', 'behavior': '业务行为场景'}
@@ -47,6 +61,29 @@ def clean_text(value, secrets=()):
 
 def clean_values(values, secrets=(), limit=HANDOFF_ITEM_LIMIT):
     return list(dict.fromkeys(clip(clean_text(value, secrets), limit)['content'] for value in values if value))
+
+
+def serialized_length(value):
+    return len(json.dumps(value, ensure_ascii=False))
+
+
+def fit_text(text, limit):
+    """裁剪 text，使其 JSON 序列化长度（含引号与转义）不超过 limit；保留头尾，失败断言常在输出末尾。"""
+    if serialized_length(text) <= limit:
+        return text, False
+    keep = limit - serialized_length(TRUNCATION_MARK)
+    while keep > 0:
+        head = keep * 2 // 3
+        candidate = text[:head] + TRUNCATION_MARK + text[len(text) - (keep - head):]
+        overshoot = serialized_length(candidate) - limit
+        if overshoot <= 0:
+            return candidate, True
+        keep -= overshoot
+    return '', True
+
+
+def fit_clean(value, limit, secrets=()):
+    return fit_text(clean_text(value if value is not None else '', secrets), limit)[0]
 
 
 def _check_name(kind, scenario_id=None):
@@ -142,15 +179,20 @@ def collect_checks(engine, state):
 
 
 def _clip_entry(entry, secrets, limit):
-    item = {'kind': entry['kind'], 'name': clean_text(entry['name'] or '', secrets)}
+    """单项失败检查裁剪到序列化长度不超过 limit；固定开销（名称、引用、键名）先扣除，余量按字段份额分配。"""
+    refs = list(dict.fromkeys(entry.get('evidence_refs') or []))[:FEEDBACK_REFS_LIMIT]
+    item = {'kind': entry['kind'], 'name': fit_clean(entry['name'], FEEDBACK_NAME_LIMIT, secrets),
+            **{field: '' for field in FEEDBACK_FIELD_SHARES}, 'evidence_refs': refs, 'truncated': True}
+    text_budget = limit - serialized_length(item)
+    if text_budget < 0:
+        return None
     truncated = False
     for field, share in FEEDBACK_FIELD_SHARES.items():
-        clipped = clip(clean_text(entry.get(field) or '', secrets), int(limit * share))
-        item[field] = clipped['content']
-        truncated = truncated or bool(clipped.get('truncated'))
-    item['evidence_refs'] = list(dict.fromkeys(entry.get('evidence_refs') or []))
-    if truncated:
-        item['truncated'] = True
+        # 空串本身序列化为两个引号，已计入固定开销。
+        value, cut = fit_text(clean_text(entry.get(field) or '', secrets), 2 + int(text_budget * share))
+        item[field], truncated = value, truncated or cut
+    if not truncated:
+        item.pop('truncated')
     return item
 
 
@@ -158,66 +200,85 @@ def _entry_key(entry):
     return digest([entry['kind'], entry['name'], entry.get('message'), entry.get('expected'), entry.get('actual')])
 
 
-def budget_checks(entries, secrets=(), total=FEEDBACK_TOTAL):
-    """失败项优先、按检查去重、按字符预算裁剪；通过项只汇成一行。"""
-    failed, passed, seen, omitted, remaining = [], [], set(), 0, total
+def _partition_checks(entries, secrets):
+    failed, passed, seen = [], [], set()
     for entry in entries:
         if entry['passed']:
             passed.append(f'{entry["kind"]}:{clean_text(entry["name"] or "", secrets)}')
-            continue
-        key = _entry_key(entry)
-        if key in seen:
-            continue
-        seen.add(key)
-        if remaining < FEEDBACK_MIN_ENTRY:
-            omitted += 1
-            continue
-        item = _clip_entry(entry, secrets, min(FEEDBACK_CHECK_LIMIT, remaining))
-        remaining -= len(json.dumps(item, ensure_ascii=False))
-        failed.append(item)
-    names = list(dict.fromkeys(passed))
-    return {'failed_checks': failed, 'omitted_checks': omitted,
-            'passed_summary': '通过：' + '、'.join(names) if names else '无通过项'}
+        elif _entry_key(entry) not in seen:
+            seen.add(_entry_key(entry))
+            failed.append(entry)
+    return failed, list(dict.fromkeys(passed))
+
+
+def budget_checks(entries, secrets=(), total=FEEDBACK_TOTAL):
+    """失败项优先、按检查去重；结果整体的序列化长度不超过 total，通过项只汇成一行。"""
+    failed, passed = _partition_checks(entries, secrets)
+    summary = fit_text('通过：' + '、'.join(passed) if passed else '无通过项', PASSED_SUMMARY_LIMIT)[0]
+    # omitted_checks 从全部失败项开始递减：位数只减不增，已度量的长度不会被事后撑大。
+    result = {'failed_checks': [], 'omitted_checks': len(failed), 'passed_summary': summary}
+    for entry in failed:
+        remaining = total - serialized_length(result) - LIST_SEPARATOR
+        item = _clip_entry(entry, secrets, min(FEEDBACK_CHECK_LIMIT, remaining)) \
+            if remaining >= FEEDBACK_MIN_ENTRY else None
+        if item is not None:
+            result['failed_checks'].append(item)
+            result['omitted_checks'] -= 1
+    return result
 
 
 def failure_digest(engine, state, *, secrets=()):
-    """验证失败时交给编码 agent 的结构化证据：失败检查、通过汇总与候选 diff 摘要。"""
-    # diff 摘要与检查共享总预算：整体不超过 FEEDBACK_TOTAL。
-    result = budget_checks(collect_checks(engine, state), secrets, FEEDBACK_TOTAL - FEEDBACK_DIFF_LIMIT)
+    """验证失败时交给编码 agent 的结构化证据：失败检查、通过汇总与候选 diff 摘要，整体不超过 FEEDBACK_TOTAL。"""
     diff = engine.workspace.diff(state.patch_base_commit or 'HEAD')
-    result['candidate_diff'] = clip(clean_text(diff, secrets), FEEDBACK_DIFF_LIMIT)
-    result['patch_hash'] = state.patch_hash
-    return result
+    content, truncated = fit_text(clean_text(diff, secrets), FEEDBACK_DIFF_LIMIT)
+    shell = {'candidate_diff': {'content': content, **({'truncated': True} if truncated else {})},
+             'patch_hash': state.patch_hash}
+    # 两个对象合并后的序列化长度恰为二者之和（去掉一对花括号、补一个分隔符）。
+    checks = budget_checks(collect_checks(engine, state), secrets, FEEDBACK_TOTAL - serialized_length(shell))
+    return {**checks, **shell}
 
 
 def failed_check_lines(failure, limit=SIGNATURE_CHECKS_LIMIT):
     lines = [f'{check["kind"]}/{check["name"]}: {check.get("message") or check.get("actual") or ""}'
              for check in (failure or {}).get('failed_checks', [])[:limit]]
-    return [clip(line, SIGNATURE_LINE_LIMIT)['content'] for line in lines]
+    return [fit_text(line, SIGNATURE_LINE_LIMIT)[0] for line in lines]
 
 
-def candidate_signature(state, *, harness_task_id, session_id, execution_id, verification_ref,
-                        failure_ref, failure, reason):
-    return {'patch_hash': state.patch_hash, 'harness_task_id': harness_task_id, 'session_id': session_id,
+def candidate_identity(state, *, harness_task_id, input_commit, acceptance_refs):
+    """失败缓存的匹配身份：同一补丁只有在同一输入提交、运行环境与验收集合下才复用已验证失败的裁决。"""
+    return {'patch_hash': state.patch_hash, 'harness_task_id': harness_task_id, 'input_commit': input_commit,
+            'environment_digest': state.environment_digest, 'test_spec_hash': state.test_spec_hash,
+            'acceptance_digest': digest(sorted(acceptance_refs))}
+
+
+def candidate_signature(identity, *, session_id, execution_id, verification_ref, failure_ref, failure,
+                        reason, verdict):
+    return {**identity, 'match_key': digest(identity), 'verdict': verdict, 'session_id': session_id,
             'execution_id': execution_id, 'verification_ref': verification_ref, 'failure_ref': failure_ref,
             'reason': reason, 'failed_checks': failed_check_lines(failure),
             'recorded_at': datetime.now(timezone.utc).isoformat()}
 
 
-def find_signature(state, patch_hash, session_id):
+def find_signature(state, identity, verdict=VERDICT_VERIFIED_FAILED):
+    """按完整匹配身份与裁决查找；默认只找宿主完整验证失败的候选（参与重复回放）。"""
+    match_key = digest(identity)
     return next((entry for entry in state.failed_candidate_signatures
-                 if entry.get('patch_hash') == patch_hash and entry.get('session_id') == session_id), None)
+                 if entry.get('match_key') == match_key and entry.get('verdict') == verdict), None)
 
 
-def failed_candidates_context(state, limit=FAILED_CANDIDATES_LIMIT):
-    """prompt 中的已失败方案：签名加一句失败原因。"""
-    result = []
-    for entry in state.failed_candidate_signatures[-limit:]:
+def failed_candidates_context(state, secrets=(), limit=FAILED_CANDIDATES_LIMIT, total=FAILED_CANDIDATES_TOTAL):
+    """prompt 中的已失败/已放弃方案：签名、裁决加一句原因；新近的优先保留，整体不超过 total。"""
+    kept = []
+    for entry in reversed(state.failed_candidate_signatures[-limit:]):
         checks = entry.get('failed_checks') or []
         reason = REASON_LABELS.get(entry.get('reason'), entry.get('reason') or '')
-        result.append({'patch_hash': entry['patch_hash'], 'harness_task_id': entry.get('harness_task_id'),
-                       'reason': reason + ('：' + checks[0] if checks else '')})
-    return result
+        candidate = {'patch_hash': entry['patch_hash'], 'verdict': entry.get('verdict'),
+                     'harness_task_id': fit_clean(entry.get('harness_task_id'), HANDOFF_ITEM_LIMIT, secrets),
+                     'reason': fit_clean(reason + ('：' + checks[0] if checks else ''), SIGNATURE_LINE_LIMIT, secrets)}
+        if serialized_length(kept + [candidate]) > total:
+            break
+        kept.append(candidate)
+    return list(reversed(kept))
 
 
 def active_correction(state):
@@ -231,15 +292,26 @@ def active_correction(state):
     return None
 
 
-def correction_context(state):
+def _signal_view(signal, secrets):
+    return {key: fit_clean(signal[key], SIGNAL_TEXT_LIMIT, secrets) if isinstance(signal[key], str) else signal[key]
+            for key in SIGNAL_KEYS if key in signal}
+
+
+def correction_context(state, secrets=(), total=LOOP_WARNING_TOTAL):
+    """纠偏上下文：只保留恢复动作、原因与信号的计数字段，清洗后整体不超过 total。"""
     correction = active_correction(state)
     if correction is None:
         return None
     entry = correction['entry']
-    signals = (entry.get('evidence') or {}).get('signals') or []
-    return {'recovery': entry.get('action'), 'cause': entry.get('cause'), 'reason': entry.get('reason'),
-            'signals': [{key: signal.get(key) for key in ('kind', 'steps', 'count')} for signal in signals],
-            'warning': state.loop_warnings[-1] if state.loop_warnings else None}
+    signals = ((entry.get('evidence') or {}).get('signals') or [])[:LOOP_SIGNALS_LIMIT]
+    warning = state.loop_warnings[-1] if state.loop_warnings else None
+    context = {'recovery': entry.get('action'), 'cause': fit_clean(entry.get('cause'), LOOP_TEXT_LIMIT, secrets),
+               'reason': fit_clean(entry.get('reason'), LOOP_TEXT_LIMIT, secrets),
+               'signals': [_signal_view(signal, secrets) for signal in signals],
+               'warning': _signal_view(warning, secrets) if isinstance(warning, dict) else None}
+    while context['signals'] and serialized_length(context) > total:
+        context['signals'].pop()
+    return context
 
 
 def mark_correction(state, index, status):
@@ -256,31 +328,34 @@ def settle_correction(engine, state):
     return engine.changed(state, recovery_episodes=mark_correction(state, correction['index'], CORRECTION_SETTLED))
 
 
-def handoff_details(engine, state, *, coder_unresolved, pending_titles, secrets=()):
-    """交接：最后一次验证仍失败的项 + 编码 agent 自报未决项；下一步与已失败尝试。"""
+def handoff_details(engine, state, *, coder_follow_ups, pending_titles, secrets=()):
+    """交接两类遗留：unresolved 是宿主验证仍失败的阻塞项（非空时拒绝接纳）；
+    follow_ups 是宿主验证通过时编码 agent 自报的遗留事项（建议性，不阻断，注入下一增量并写入报告）。"""
     failing = [entry for entry in collect_checks(engine, state) if not entry['passed']]
     verification_lines = [f'{entry["kind"]}/{entry["name"]}: {entry.get("message") or entry.get("actual")}'
                           for entry in failing]
-    unresolved = clean_values(verification_lines + list(coder_unresolved), secrets)
-    next_steps = ['下一增量先核对 unresolved 中的遗留项，再推进自身目标'] if unresolved else []
+    follow_ups = clean_values(coder_follow_ups, secrets)
+    next_steps = ['下一增量先核对 follow_ups 中的遗留事项，再推进自身目标'] if follow_ups else []
     next_steps += [f'待领取增量：{title}' for title in clean_values(pending_titles, secrets)[:HANDOFF_PENDING_LIMIT]]
     if not next_steps:
         next_steps = ['全部增量已完成，进入最终累计验收']
-    return {'unresolved': unresolved, 'next_steps': next_steps,
+    return {'unresolved': clean_values(verification_lines, secrets), 'follow_ups': follow_ups,
+            'next_steps': next_steps,
             'failed_attempt_refs': [entry['verification_ref'] for entry in state.failed_candidate_signatures]}
 
 
 def handoff_context(session, handoff, secrets=(), total=HANDOFF_TOTAL):
-    """上一增量交接注入下一增量 prompt；整体按字符预算裁剪。"""
-    context = {'harness_task_id': session.harness_task_id, 'candidate_commit': handoff.get('candidate_commit'),
-               'completed': handoff.get('completed') or [], 'unresolved': [], 'next_steps': [],
-               'failed_attempts': len(handoff.get('failed_attempt_refs') or [])}
-    remaining = total
-    for field in ('unresolved', 'next_steps'):
+    """上一增量交接注入下一增量 prompt：全部字段清洗，整体序列化长度不超过 total。"""
+    context = {'harness_task_id': fit_clean(session.harness_task_id, HANDOFF_ITEM_LIMIT, secrets),
+               'candidate_commit': handoff.get('candidate_commit'),
+               'completed': clean_values((handoff.get('completed') or [])[:HANDOFF_PENDING_LIMIT], secrets),
+               'follow_ups': [], 'next_steps': [],
+               'failed_attempts': len(handoff.get('failed_attempt_refs') or []), 'truncated': False}
+    for field in ('follow_ups', 'next_steps'):
         for value in clean_values(handoff.get(field) or [], secrets):
-            if remaining < len(value):
+            # 先度量再追加；truncated 由 false 改为 true 只会缩短序列化结果。
+            if serialized_length(context) + serialized_length(value) + LIST_SEPARATOR > total:
                 context['truncated'] = True
                 break
             context[field].append(value)
-            remaining -= len(value)
     return context

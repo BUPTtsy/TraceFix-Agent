@@ -549,9 +549,8 @@ class MemoryHarnessStore:
                     handoff.verification_ref, handoff.environment_digest) != (session.input_commit, candidate_commit,
                     session.source_manifest, session.patch_hash, verification_ref, session.environment_digest):
                 raise HarnessConflict('交接与候选不一致')
-            # unresolved 只记录遗留项供下一增量与报告使用；是否据此转人工或重新规划由上层决定。
-            if handoff.pending_operations:
-                raise HarnessConflict('交接仍有未决操作')
+            if handoff.pending_operations or handoff.unresolved:
+                raise HarnessConflict('交接仍有未决操作或未完成项')
             self._verification_evidence(session, verification)
             for ref in verification.reproduction_refs + verification.regression_refs:
                 self.artifacts.read(scope_id, session.run_id, ref)

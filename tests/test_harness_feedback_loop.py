@@ -5,9 +5,11 @@ import pytest
 
 from tracefix.agents.claude_sdk_adapter import ExecutionResult
 from tracefix.agents.claude_sdk_config import ClaudeSdkConfig
-from tracefix.runtime.contracts import RunState, digest
+from tracefix.runtime.contracts import Phase, RunState, digest
 from tracefix.runtime.harness import HarnessRuntime
-from tracefix.runtime.harness_feedback import FEEDBACK_TOTAL, failure_digest
+from tracefix.runtime.harness_feedback import (FAILED_CANDIDATES_TOTAL, FEEDBACK_TOTAL, HANDOFF_TOTAL,
+    LOOP_WARNING_TOTAL, active_correction, candidate_identity, candidate_signature, correction_context,
+    failed_candidates_context, failure_digest, find_signature, handoff_context)
 from tracefix.runtime.smoke import FakeBrowser, FakeRunner, make_engine
 from tracefix.storage.harness import MemoryHarnessStore
 
@@ -172,12 +174,18 @@ def test_failure_digest_dedupes_checks_clips_to_budget_and_scrubs_credentials(tm
         refs.append(put_validation(engine, state, 'behavior', {**failing_assertion,
             'assertions': [{**failing_assertion['assertions'][0], 'matches': index}]},
             scenario_id=f'scenario-{index}'))
+    # 大量通过项（长场景名）与转义密集的 diff：只按原文字符计数会让序列化结果超出预算。
+    for index in range(200):
+        refs.append(put_validation(engine, state, 'behavior', {'passed': True},
+                                   scenario_id=f'passing-scenario-{index}-' + 'x' * 50))
     state.validation_refs = refs
-    (engine.workspace.root / 'src/value.ts').write_text('export const token = "' + CREDENTIAL_VALUE + '";\n',
-                                                        encoding='utf-8')
+    escaped_lines = '"\t"\n' * 3000
+    (engine.workspace.root / 'src/value.ts').write_text('export const token = "' + CREDENTIAL_VALUE + '";\n'
+                                                        + escaped_lines, encoding='utf-8')
     result = failure_digest(engine, state, secrets=[CREDENTIAL_VALUE])
     text = json.dumps(result, ensure_ascii=False)
-    assert len(text) <= FEEDBACK_TOTAL * 1.2
+    # 硬上限：按最终序列化长度计，名称、引用、通过汇总与 diff 摘要全部计入预算。
+    assert len(text) <= FEEDBACK_TOTAL
     for secret in (CONSOLE_SECRET, NETWORK_SECRET, CREDENTIAL_VALUE, 'A' * 30, 'user:pw'):
         assert secret not in text
     kinds = [check['kind'] for check in result['failed_checks']]
@@ -190,7 +198,8 @@ def test_failure_digest_dedupes_checks_clips_to_budget_and_scrubs_credentials(tm
     assert 'token' in result['candidate_diff']['content']
 
 
-async def test_handoff_carries_unresolved_and_next_steps_into_next_increment(tmp_path):
+async def test_handoff_carries_follow_ups_and_next_steps_into_next_increment(tmp_path):
+    """宿主验证通过时 coder 自报的遗留事项是建议项 follow_ups：不阻断接纳，注入下一增量并写入报告。"""
     executor = ScriptedExecutor({'increment-one': [FIXED], 'increment-two': [GUARDED]},
                                 unresolved={'increment-one': ['补充持久化边界单测']})
     engine, state, harness = await create_engine(tmp_path, executor)
@@ -198,16 +207,22 @@ async def test_handoff_carries_unresolved_and_next_steps_into_next_increment(tmp
     assert harness.job(state).status == 'COMPLETED', output['data'].get('error')
     first, _ = coder_sessions(harness, state)
     handoff = engine.artifacts.json(state.scope_id, first.run_id, first.handoff_ref)
-    assert '补充持久化边界单测' in ' '.join(handoff['unresolved'])
+    assert handoff['unresolved'] == []
+    assert handoff['follow_ups'] == ['补充持久化边界单测']
     assert handoff['next_steps']
     first_run = engine.store.load(first.run_id, state.scope_id)
-    reported = events_of(engine, first_run, 'harness.coder.unresolved')
-    assert reported and reported[0]['unresolved'] == ['补充持久化边界单测']
+    reported = events_of(engine, first_run, 'harness.coder.follow_ups')
+    assert reported and reported[0]['follow_ups'] == ['补充持久化边界单测']
+    assert not events_of(engine, first_run, 'harness.coder.unresolved')
     _, second_payload = executor.coder_payloads()
     previous = second_payload['previous_handoff']
     assert previous['harness_task_id'] == 'increment-one'
-    assert '补充持久化边界单测' in ' '.join(previous['unresolved'])
+    assert previous['follow_ups'] == ['补充持久化边界单测']
     assert previous['next_steps'] == handoff['next_steps']
+    host = harness._read(state)
+    assert host['lineage'][0]['follow_ups'] == ['补充持久化边界单测']
+    report = engine.artifacts.json(state.scope_id, host['final_report_run_id'], host['final_report_ref'])
+    assert report['increments'][0]['follow_ups'] == ['补充持久化边界单测']
 
 
 async def test_duplicate_patch_hash_replays_cached_failure_without_full_reverification(tmp_path):
@@ -317,3 +332,176 @@ async def test_duplicate_replay_registration_survives_crash_and_allocates_one_in
     assert len(events_of(engine, run, 'harness.candidate.duplicate')) == 1
     third = executor.coder_payloads()[2]
     assert third['feedback']['reason'] == 'duplicate_candidate'
+
+
+def inject_correction(engine):
+    async def correct(current):
+        # 走真实恢复路径：无进展信号 -> correct_strategy，阶段由 PATCH/VERIFY 退回 DIAGNOSE。
+        return await engine._mark_loop(current, engine._loop_state_fingerprint(current), [],
+            [{'kind': 'no_progress', 'steps': engine.LOOP_NO_PROGRESS_LIMIT}])
+    return correct
+
+
+async def test_deferred_correction_takes_effect_once_execution_sealed_and_candidate_bound(tmp_path):
+    """候选未绑定时纠偏只能延后：保留待处理状态，候选绑定后再次进入编码时开启新 invocation。"""
+    executor = ScriptedExecutor({'only': [NOT_FIXED, FIXED]})
+    engine, state, harness = await create_engine(tmp_path, executor)
+    original_patch, patch_calls, correct = engine.patch, [], inject_correction(engine)
+
+    async def patch_with_early_correction(current, node):
+        patch_calls.append(current.run_id)
+        if len(patch_calls) == 1:
+            # 首个候选绑定前触发纠偏：执行已封存但候选未绑定，只能延后。
+            return engine.output(await correct(current), 'prelude')
+        output = await original_patch(current, node)
+        if len(patch_calls) == 2:
+            # 候选已绑定后，恢复把阶段退回 DIAGNOSE（无新反馈）：纠偏此时应当生效。
+            applied = RunState.model_validate(output['data'])
+            return engine.output(engine.changed(applied, phase=Phase.DIAGNOSE), 'harness_code')
+        return output
+
+    engine.patch = patch_with_early_correction
+    output = await engine.run(state)
+    assert harness.job(state).status == 'COMPLETED', output['data'].get('error')
+    run = engine.store.load(coder_sessions(harness, state)[0].run_id, state.scope_id)
+    deferred = events_of(engine, run, 'harness.strategy.correction_deferred')
+    assert [event['mode'] for event in deferred] == ['deferred_unbound_candidate']
+    corrected = events_of(engine, run, 'harness.strategy.corrected')
+    assert [event['mode'] for event in corrected] == ['new_invocation']
+    assert started_invocations(engine, run) == ['1', '2']
+    second = executor.coder_payloads()[1]
+    assert second['feedback']['reason'] == 'strategy_correction'
+    assert second['loop_warning']['recovery'] == 'correct_strategy'
+    assert [entry['verdict'] for entry in run.failed_candidate_signatures] == ['abandoned']
+
+
+async def test_correction_grace_marker_restored_when_crash_follows_host_record(tmp_path, monkeypatch):
+    """纠偏宿主记录落盘后、Run 状态保存前崩溃：重入编码时从宿主记录恢复"等待裁决"宽限标记。"""
+    executor = ScriptedExecutor({'only': [NOT_FIXED, OTHER_NOT_FIXED, FIXED]})
+    engine, state, harness = await create_engine(tmp_path, executor)
+    verify, seen, correct = engine.verify, [], inject_correction(engine)
+
+    async def verify_with_injected_correction(current, node):
+        if current.patch_hash not in seen:
+            seen.append(current.patch_hash)
+            if len(seen) == 2:
+                return engine.output(await correct(current), 'prelude')
+        return await verify(current, node)
+
+    real_changed, original_code, crashed, reentered = engine.changed, harness.code, [], []
+
+    def changed_with_crash(current, **delta):
+        marks = [entry.get('harness_correction') for entry in delta.get('recovery_episodes') or []]
+        if not crashed and 'awaiting_verdict' in marks:
+            crashed.append(True)
+            raise InjectedCrash('宿主记录落盘后、状态保存前崩溃')
+        return real_changed(current, **delta)
+
+    async def code_with_reentry(current_engine, current):
+        try:
+            return await original_code(current_engine, current)
+        except InjectedCrash:
+            # 进程重启后从 store 中已持久化的 Run 状态重入编码节点。
+            output = await original_code(current_engine, current_engine.store.load(current.run_id, current.scope_id))
+            reentered.append(RunState.model_validate(output['data']))
+            return output
+
+    engine.verify = verify_with_injected_correction
+    monkeypatch.setattr(engine, 'changed', changed_with_crash)
+    harness.code = code_with_reentry
+    output = await engine.run(state)
+    assert crashed and reentered
+    assert harness.job(state).status == 'COMPLETED', output['data'].get('error')
+    restored = active_correction(reentered[0])
+    assert restored is not None and restored['entry'].get('harness_correction') == 'awaiting_verdict'
+    assert engine._recovery_grace(reentered[0], restored['entry']) is True
+    run = engine.store.load(coder_sessions(harness, state)[0].run_id, state.scope_id)
+    assert started_invocations(engine, run) == ['1', '2', '3']
+    assert len(events_of(engine, run, 'harness.strategy.corrected')) == 1
+
+
+async def test_abandoned_candidate_resubmitted_gets_real_verdict_instead_of_replay(tmp_path):
+    """纠偏中止的候选未经验证，只记为 abandoned：同一补丁再次提交时完整验证，不回放缓存。"""
+    executor = ScriptedExecutor({'only': [NOT_FIXED, NOT_FIXED, FIXED]})
+    engine, state, harness = await create_engine(tmp_path, executor)
+    verify, seen, correct = engine.verify, [], inject_correction(engine)
+
+    async def verify_with_injected_correction(current, node):
+        if current.patch_hash not in seen:
+            seen.append(current.patch_hash)
+            if len(seen) == 1:
+                # 首个候选验证开始前即触发纠偏：该候选从未取得宿主裁决。
+                return engine.output(await correct(current), 'prelude')
+        return await verify(current, node)
+
+    engine.verify = verify_with_injected_correction
+    output = await engine.run(state)
+    assert harness.job(state).status == 'COMPLETED', output['data'].get('error')
+    run = engine.store.load(coder_sessions(harness, state)[0].run_id, state.scope_id)
+    assert not events_of(engine, run, 'harness.candidate.duplicate')
+    failed_original = [event for event in increment_events(engine, run, 'gate.decided')
+                       if event.get('validation') == 'original' and event['passed'] is False]
+    assert len(failed_original) == 1
+    assert [(entry['patch_hash'], entry['verdict']) for entry in run.failed_candidate_signatures] == [
+        (seen[0], 'abandoned'), (seen[0], 'verified_failed')]
+    assert started_invocations(engine, run) == ['1', '2', '3']
+
+
+def signature_state(**updates):
+    values = {'scope_id': 'scope', 'goal': '签名', 'url': 'http://app.test', 'patch_hash': 'patch-a',
+              'environment_digest': 'env-a', 'test_spec_hash': 'spec-a', **updates}
+    return RunState(**values)
+
+
+def test_failed_signature_matches_only_same_input_environment_and_acceptance():
+    """失败缓存绑定 patch_hash、input_commit、环境摘要与验收集合：任一变化都必须重新验证。"""
+    recorded = signature_state()
+    identity = candidate_identity(recorded, harness_task_id='only', input_commit='commit-a',
+                                  acceptance_refs=['original', 'regression'])
+    entry = candidate_signature(identity, session_id='session', execution_id='execution',
+        verification_ref='verification', failure_ref='failure', reason='verification_failed',
+        verdict='verified_failed', failure={'failed_checks': []})
+    recorded.failed_candidate_signatures = [entry]
+    same = candidate_identity(signature_state(failed_candidate_signatures=[entry]), harness_task_id='only',
+                              input_commit='commit-a', acceptance_refs=['regression', 'original'])
+    assert find_signature(recorded, same) == entry
+    variants = [(signature_state(environment_digest='env-b'), 'commit-a', ['original', 'regression']),
+                (signature_state(), 'commit-b', ['original', 'regression']),
+                (signature_state(test_spec_hash='spec-b'), 'commit-a', ['original', 'regression']),
+                (signature_state(), 'commit-a', ['original'])]
+    for current, input_commit, acceptance in variants:
+        changed = candidate_identity(current, harness_task_id='only', input_commit=input_commit,
+                                     acceptance_refs=acceptance)
+        assert find_signature(recorded, changed) is None, changed
+    abandoned = {**entry, 'verdict': 'abandoned'}
+    recorded.failed_candidate_signatures = [abandoned]
+    assert find_signature(recorded, same) is None
+
+
+def test_prompt_context_sections_are_hard_capped_and_scrubbed():
+    """previous_handoff、failed_candidates、loop_warning 注入 coder prompt 前清洗凭据并受硬预算约束。"""
+    # 凭据放在长文本末尾：裁剪保留头尾，尾部凭据必须在注入前被清洗。
+    secret_text = '长' * 2000 + f'\nAuthorization: Bearer {CONSOLE_SECRET}\n{CREDENTIAL_VALUE}'
+    session = type('Session', (), {'harness_task_id': 'task-' + CREDENTIAL_VALUE})()
+    handoff = {'candidate_commit': 'c' * 40, 'completed': [secret_text] * 3,
+               'follow_ups': [f'{index}:' + secret_text for index in range(40)],
+               'next_steps': [f'{index}:' + secret_text for index in range(40)],
+               'failed_attempt_refs': ['ref'] * 5}
+    contexts = [(handoff_context(session, handoff, [CREDENTIAL_VALUE]), HANDOFF_TOTAL)]
+    state = signature_state()
+    state.failed_candidate_signatures = [{'patch_hash': 'p' * 64, 'harness_task_id': secret_text,
+        'reason': 'verification_failed', 'verdict': 'verified_failed', 'failed_checks': [secret_text]}] * 8
+    contexts.append((failed_candidates_context(state, [CREDENTIAL_VALUE]), FAILED_CANDIDATES_TOTAL))
+    state.recovery_episodes = [{'action': 'correct_strategy', 'status': 'continued', 'progress': False,
+        'cause': secret_text, 'reason': secret_text,
+        'evidence': {'signals': [{'kind': secret_text, 'steps': 40, 'count': 3}] * 20}}]
+    state.loop_warnings = [{'kind': secret_text, 'steps': 30, 'fingerprint': secret_text}]
+    contexts.append((correction_context(state, [CREDENTIAL_VALUE]), LOOP_WARNING_TOTAL))
+    for context, limit in contexts:
+        text = json.dumps(context, ensure_ascii=False)
+        assert len(text) <= limit, (limit, len(text))
+        assert CONSOLE_SECRET not in text and CREDENTIAL_VALUE not in text
+    handoff_view, candidates, warning = (context for context, _ in contexts)
+    assert handoff_view['truncated'] is True and handoff_view['follow_ups']
+    assert candidates and candidates[-1]['verdict'] == 'verified_failed'
+    assert warning['recovery'] == 'correct_strategy' and warning['signals']
