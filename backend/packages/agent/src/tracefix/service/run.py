@@ -542,6 +542,12 @@ async def execute_resume_request(request, settings):
             else:
                 result = failure_result(task_id=request.task_id, run_id=request.run_id,
                     repo_id=request.repo_id, code='runtime_close_failed')
+        if session is not None and session.engine is not None:
+            # Docker 资源残留只作信息披露（close 不抛出这类失败），不设 cleanup_failed、不阻断交付。
+            residue = [item for item in getattr(session.engine.runner, 'cleanup_errors', None) or []
+                       if isinstance(item, dict)]
+            if residue:
+                result.setdefault('cleanup_errors', []).extend(residue)
     return safe_result(result, settings)
 
 

@@ -36,6 +36,6 @@ async def verified_sdk_candidate(tmp_path, *, configure=None, runner_factory=Non
 async def finalize_sdk_candidate(engine, state):
     output = await engine.harness.review(engine, state)
     active = RunState.model_validate(output['data'])
-    assert output['next_node'] == 'finalize', active.error
-    await engine.finalize(active, None)
+    assert output['next_node'] == 'close_increment', active.error
+    await engine.close_increment(active, None)
     return engine.store.load(active.run_id, active.scope_id)

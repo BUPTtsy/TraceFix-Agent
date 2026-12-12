@@ -10,6 +10,7 @@ import pytest
 from tracefix.config import Profile
 from tracefix.execution.browser import (MCPActionUnknown, MCPBrowser, MCPConnectionError,
                                         assertions, resolve_locator)
+from tracefix.execution.ownership import owner_label_args
 from tracefix.execution.platforms import bind_mount, container_user
 from tracefix.execution.policy import Policy
 from tracefix.execution.runner import DockerRunner
@@ -406,11 +407,11 @@ async def test_runner_prepares_nested_mountpoints_before_readonly_bind(tmp_path,
     calls = []
     image_call = ('image', 'inspect', profile.image, profile.browser_image)
     network_call = ('network', 'create', '--internal', '--label',
-                    'tracefix.run=' + runner.run_id, runner.network)
+                    'tracefix.run=' + runner.run_id, *owner_label_args(), runner.network)
     volume_call = ('volume', 'create', '--label', 'tracefix.run=' + runner.run_id,
-                   runner.dependency_volume)
+                   *owner_label_args(), runner.dependency_volume)
     start_call = ('run', '-d', '--name', runner.name, '--network', runner.network,
-        '--network-alias', 'app', '--label', 'tracefix.run=' + runner.run_id,
+        '--network-alias', 'app', '--label', 'tracefix.run=' + runner.run_id, *owner_label_args(),
         '--user', container_user(), '--cap-drop=ALL', '--security-opt=no-new-privileges',
         '--pids-limit=128', '--memory=1g', '--cpus=2', '--read-only',
         '--tmpfs', '/tmp:rw,nosuid,size=128m,mode=1777',
@@ -511,7 +512,7 @@ async def test_runner_preparation_precedes_start_and_failure_cleans_resources(tm
         with pytest.raises(RuntimeError, match='前置准备失败'):
             await runner.start(state.source_manifest)
         assert not any(arguments[:2] == ('run', '-d') for arguments in calls)
-        assert ('rm', '-f', runner.name+'-prepare') in calls
+        assert ('rm', '-f', '-v', runner.name+'-prepare') in calls
         assert ('volume', 'rm', runner.dependency_volume) in calls
         assert ('network', 'rm', runner.network) in calls
         assert runner._started is False

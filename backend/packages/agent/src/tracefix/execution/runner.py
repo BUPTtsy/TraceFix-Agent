@@ -2,11 +2,19 @@
 
 import asyncio
 import json
+import logging
 import os
 import re
 
 from tracefix.runtime.contracts import digest
+from tracefix.execution.ownership import owner_label_args
 from tracefix.execution.platforms import subprocess_options, terminate_tree, container_user, bind_mount
+
+logger = logging.getLogger(__name__)
+# 资源已不存在或 --rm 自动删除已在进行，均视为清理完成。
+_GONE = re.compile(r'no such (?:container|volume|network|object)|not found|removal of container .* already in progress',
+                   re.IGNORECASE)
+_CONTAINER_ID = re.compile(r'[0-9a-f]{12,64}')
 
 
 async def process(argv, timeout=120, *, output_limit=100_000):
@@ -21,6 +29,92 @@ async def process(argv, timeout=120, *, output_limit=100_000):
     text = output.decode(errors='replace')
     return {'passed': p.returncode == 0, 'exit_code': p.returncode,
             'output': text if output_limit is None else text[-output_limit:]}
+
+
+# 清理重试退避（秒）；--rm 容器可能仍在异步删除或挂在网络上。
+RETRY_DELAYS = (0.5, 1.0)
+# close() 内重试的总时间额度（秒），须远小于 RunServices 对单个资源的 10 秒关闭上限。
+CLOSE_RETRY_BUDGET = 5.0
+
+
+async def _cleanup_call(docker, args):
+    """执行一条清理命令；超时、CLI 缺失等异常折算为 exit_code=None 的失败结果，取消照常传播。"""
+    try:
+        result = await docker(*args, check=False)
+        return {'passed': result.get('passed') is True, 'exit_code': result.get('exit_code'),
+                'output': str(result.get('output') or '')}
+    except Exception as error:
+        return {'passed': False, 'exit_code': None, 'output': f'{type(error).__name__}: {error}'}
+
+
+def _removed(result):
+    """成功或 daemon 报告资源已不存在都视为清理完成；本地异常文本不参与匹配。"""
+    return result['passed'] or result['exit_code'] is not None and _GONE.search(result['output']) is not None
+
+
+def _failure(resource, name, result):
+    """生成 cleanup_errors 条目并记录告警。"""
+    message = result['output'].strip()[-300:]
+    logger.warning('Docker 清理失败：%s %s（退出码 %s）：%s', resource, name, result['exit_code'], message)
+    return {'code': 'docker_cleanup_failed', 'resource': resource, 'name': name,
+            'exit_code': result['exit_code'], 'message': message}
+
+
+async def _retry_remove(docker, resource, name, args, attempts, delays, deadline, before=None):
+    """首次必执行；deadline（事件循环时间）之后不再发起重试。"""
+    delays = RETRY_DELAYS if delays is None else delays
+    loop = asyncio.get_running_loop()
+    for attempt in range(max(1, attempts)):
+        if attempt:
+            delay = delays[min(attempt - 1, len(delays) - 1)] if delays else 0
+            if deadline is not None and loop.time() + delay > deadline:
+                break
+            if delay:
+                await asyncio.sleep(delay)
+        if before is not None and await before():
+            return None
+        result = await _cleanup_call(docker, args)
+        if _removed(result):
+            return None
+    return _failure(resource, name, result)
+
+
+async def remove_containers(docker, names):
+    """逐个 rm -f -v；单个失败不影响其余，返回失败条目列表。"""
+    errors = []
+    for name in dict.fromkeys(names):
+        result = await _cleanup_call(docker, ('rm', '-f', '-v', name))
+        if not _removed(result):
+            errors.append(_failure('container', name, result))
+    return errors
+
+
+async def remove_volume(docker, name, *, attempts=3, delays=None, deadline=None):
+    """带短重试删除卷，应对 --rm 容器尚未释放挂载；返回失败条目或 None。"""
+    return await _retry_remove(docker, 'volume', name, ('volume', 'rm', name), attempts, delays, deadline)
+
+
+async def remove_network(docker, name, *, attempts=3, delays=None, deadline=None):
+    """每轮先强制断开残留 endpoint 再 network rm；返回失败条目或 None。"""
+    async def disconnect():
+        inspected = await _cleanup_call(docker, ('network', 'inspect', name))
+        if not inspected['passed']:
+            # 已不存在则无需 rm；其他 inspect 失败仍尝试 rm，由 rm 结果决定。
+            return _removed(inspected)
+        try:
+            records = json.loads(inspected['output'])
+            endpoints = [(key, info) for record in records if isinstance(record, dict)
+                         for key, info in ((record.get('Containers') or {}).items())]
+        except (ValueError, TypeError, AttributeError):
+            endpoints = []
+        for key, info in endpoints:
+            # 已删除容器的陈旧 endpoint 只能按名称强制断开。
+            target = (info.get('Name') if isinstance(info, dict) else None) or key
+            if isinstance(target, str) and re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]*', target):
+                await _cleanup_call(docker, ('network', 'disconnect', '-f', name, target))
+        return False
+    return await _retry_remove(docker, 'network', name, ('network', 'rm', name), attempts, delays,
+                               deadline, before=disconnect)
 
 
 class DockerRunner:
@@ -41,6 +135,10 @@ class DockerRunner:
         self._started = False
         self.command_only = False
         self.actual_digest = ''
+        # close() 未能删除的 Docker 资源；只作报告披露，不改变调用方成功/失败语义。
+        self.cleanup_errors = []
+        self._close_errors = []
+        self.cleanup_retry_delays = None
 
     async def docker(self, *args, check=True, output_limit=100_000):
         """通过无 shell 的 Docker CLI 调用执行一条受控命令。"""
@@ -130,12 +228,14 @@ class DockerRunner:
         if self.resolved_image_ids is None:
             await self._resolve_image_ids()
         self._started = True
-        await self.docker('network', 'create', '--internal', '--label', 'tracefix.run='+self.run_id, self.network)
-        await self.docker('volume', 'create', '--label', 'tracefix.run='+self.run_id, self.dependency_volume)
+        await self.docker('network', 'create', '--internal', '--label', 'tracefix.run='+self.run_id,
+                          *owner_label_args(), self.network)
+        await self.docker('volume', 'create', '--label', 'tracefix.run='+self.run_id,
+                          *owner_label_args(), self.dependency_volume)
         if self.profile.commands.get('prepare'):
             try:
                 await self.docker('run', '--rm', '--name', self.name+'-prepare',
-                    '--network', self.network, '--label', 'tracefix.run='+self.run_id,
+                    '--network', self.network, '--label', 'tracefix.run='+self.run_id, *owner_label_args(),
                     '--user', container_user(), '--cap-drop=ALL', '--security-opt=no-new-privileges',
                     '--pids-limit=128', '--memory=1g', '--cpus=2', '--read-only',
                     '--tmpfs', '/tmp:rw,nosuid,size=128m,mode=1777',
@@ -151,7 +251,7 @@ class DockerRunner:
         entrypoint = ['--entrypoint', 'node'] if self.command_only else []
         command = ['--input-type=module', '-e', 'setInterval(()=>{}, 1000)'] if self.command_only else self.profile.commands['start']
         await self.docker('run', '-d', '--name', self.name, '--network', self.network, '--network-alias', 'app',
-            '--label', 'tracefix.run='+self.run_id, '--user', container_user(),
+            '--label', 'tracefix.run='+self.run_id, *owner_label_args(), '--user', container_user(),
             '--cap-drop=ALL', '--security-opt=no-new-privileges', '--pids-limit=128', '--memory=1g', '--cpus=2',
             '--read-only', '--tmpfs', '/tmp:rw,nosuid,size=128m,mode=1777',
             '--tmpfs', '/app/dist:rw,nosuid,size=128m,mode=1777',
@@ -204,14 +304,27 @@ class DockerRunner:
         return result
 
     async def close(self):
-        """幂等地清理应用、浏览器容器和专用网络。"""
+        """幂等地清理本 Run 的容器、依赖卷和专用网络；docker 清理失败记入 cleanup_errors，不抛出。"""
         try:
-            if self.profile.commands.get('prepare'):
-                await self.docker('rm', '-f', self.name+'-prepare', check=False)
-            await self.docker('rm', '-f', '-v', self.name, check=False)
-            await self.docker('rm', '-f', self.name+'-browser', check=False)
-            await self.docker('volume', 'rm', self.dependency_volume, check=False)
-            await self.docker('network', 'rm', self.network, check=False)
+            # 重试共享时间额度：持续失败时不拖过 RunServices 的 10 秒关闭上限。
+            deadline = asyncio.get_running_loop().time() + CLOSE_RETRY_BUDGET
+            names = (self.name, self.name+'-browser', self.name+'-prepare')
+            errors = await remove_containers(self.docker, names)
+            # 按 Run 标签兜底：Playwright 验收等 --rm 容器可能仍未退出。
+            listed = await _cleanup_call(self.docker, ('ps', '-aq', '--filter', 'label=tracefix.run='+self.run_id))
+            if listed['passed']:
+                errors += await remove_containers(self.docker,
+                    [item for item in listed['output'].split() if _CONTAINER_ID.fullmatch(item)])
+            else:
+                # 无法重新列举时，上次按 id 记录的残留无法确认已消失，继续保留。
+                errors += [error for error in self._close_errors
+                           if error['resource'] == 'container' and error['name'] not in names]
+            for remove, name in ((remove_volume, self.dependency_volume), (remove_network, self.network)):
+                error = await remove(self.docker, name, delays=self.cleanup_retry_delays, deadline=deadline)
+                errors += [] if error is None else [error]
+            # 本次结果取代上次 close 的条目；_rebind 继承来的其他 runner 条目原样保留。
+            self.cleanup_errors = [error for error in self.cleanup_errors if error not in self._close_errors] + errors
+            self._close_errors = errors
         finally:
             # continuation 可复用固定镜像 ID 重新启动；最终 runtime=True 仍须读取真实容器。
             self._started = False
@@ -222,7 +335,7 @@ class DockerRunner:
         if self._browser_command is not None:
             return self._browser_command
         command = ['docker', 'run', '--rm', '-i', '--init', '--network', self.network,
-                '--name', self.name+'-browser', '--label', 'tracefix.run='+self.run_id,
+                '--name', self.name+'-browser', '--label', 'tracefix.run='+self.run_id, *owner_label_args(),
                 '--user', 'pwuser', '--cap-drop=ALL',
                 '--security-opt=no-new-privileges', '--pids-limit=256', '--memory=1g', '--cpus=2',
                 '--read-only', '--tmpfs', '/tmp:rw,nosuid,size=512m,mode=1777']

@@ -8,6 +8,7 @@ from tracefix.config import Profile, Project
 from tracefix.service.session import Session
 from tracefix.console import dispatch
 from tracefix.execution.repository import run_git, safe_commit, safe_index_files
+from tracefix.execution.ownership import owner_label_args
 from tracefix.execution.platforms import bind_mount, container_user
 from tracefix.execution.runner import DockerRunner
 from tracefix.execution.workspace import Workspace
@@ -333,11 +334,11 @@ async def test_runner_accepts_bound_export_and_allowed_continuation(tmp_path):
     app_image_id, browser_image_id = 'sha256:' + 'a' * 64, 'sha256:' + 'b' * 64
     image_call = ('image', 'inspect', profile.image, profile.browser_image)
     network_call = ('network', 'create', '--internal', '--label',
-                    'tracefix.run=' + runner.run_id, runner.network)
+                    'tracefix.run=' + runner.run_id, *owner_label_args(), runner.network)
     volume_call = ('volume', 'create', '--label', 'tracefix.run=' + runner.run_id,
-                   runner.dependency_volume)
+                   *owner_label_args(), runner.dependency_volume)
     start_call = ('run', '-d', '--name', runner.name, '--network', runner.network,
-        '--network-alias', 'app', '--label', 'tracefix.run=' + runner.run_id,
+        '--network-alias', 'app', '--label', 'tracefix.run=' + runner.run_id, *owner_label_args(),
         '--user', container_user(), '--cap-drop=ALL', '--security-opt=no-new-privileges',
         '--pids-limit=128', '--memory=1g', '--cpus=2', '--read-only',
         '--tmpfs', '/tmp:rw,nosuid,size=128m,mode=1777',

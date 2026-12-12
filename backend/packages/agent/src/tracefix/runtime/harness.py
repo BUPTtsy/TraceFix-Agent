@@ -786,38 +786,14 @@ class HarnessRuntime:
             manifest = InitializationManifest.model_validate(engine.artifacts.json(state.scope_id,
                 initializer.run_id, job.initialization_ref))
             if initialization_valid(manifest, goal_hash=job.goal_hash, environment_digest=key):
-                return await self.claim(engine, state)
+                return engine.output(state, 'harness_claim')
         session = self.session(state)
         if session.kind != 'initializer' or session.status != 'RUNNING':
             session = self.store.create_session(HarnessSession(job_id=job.job_id, scope_id=state.scope_id,
                 kind='initializer', run_id=state.run_id, input_commit=job.accepted_commit),
                 scope_id=state.scope_id, expected_revision=job.revision)
             state = engine.changed(state, harness_session_id=session.session_id, harness_task_id=None)
-        writable = []
-        for path in engine.source['files']:
-            try:
-                engine.workspace.path(path, write=True)
-            except PermissionError:
-                continue
-            writable.append(path)
-        # 与 validate_plan 对齐：每个增量必须声明非空文件范围；验收由宿主独立执行，不能单列为增量。
-        files = {'type': 'array', 'items': {'type': 'string'}, 'minItems': 1}
-        schema = {'type': 'object', 'properties': {'commands': {'type': 'array', 'items': {
-            'type': 'array', 'items': {'type': 'string'}}}, 'work_items': {'type': 'array', 'minItems': 1,
-            'items': {'type': 'object', 'properties': {'id': {'type': 'string'},
-                'title': {'type': 'string'}, 'depends_on': {'type': 'array', 'items': {'type': 'string'}},
-                'acceptance_refs': {'type': 'array', 'items': {'type': 'string'}},
-                'allowed_files': files, 'writable_files': files},
-                'required': ['id', 'title', 'depends_on', 'acceptance_refs', 'allowed_files', 'writable_files'],
-                'additionalProperties': False}}}, 'required': ['commands', 'work_items'],
-            'additionalProperties': False}
-        prompt = json.dumps({'goal': state.goal, 'input_commit': job.accepted_commit,
-            'acceptance_refs': job.acceptance_refs, 'allowed_files': list(engine.source['files']),
-            'writable_files': writable, 'approved_commands': engine.profile.commands,
-            'instruction': ('只读检查环境，提出依赖无环的最小增量计划；不得改变冻结验收项。'
-                '每个增量都必须修改源码，writable_files 至少一个且取自 writable_files；'
-                '验证、复现与回归由宿主在每个增量后独立执行，不要单列只做验证的增量。')},
-            ensure_ascii=False)
+        prompt, schema = self._initializer_input(engine, state, job)
         state, execution, result = await self._execute(engine, state, 'initializer', prompt,
                                                      output_schema=schema)
         from tracefix.execution.candidate_export import SDKWorkspace
@@ -828,10 +804,9 @@ class HarnessRuntime:
         if result.status != 'SUCCEEDED' or result.structured_output is None:
             raise ValueError('initializer 未形成有效结构化计划')
         proposal = result.structured_output
-        commands = command_suggestions(proposal['commands'], engine.profile)
         manifest = InitializationManifest(**self._identity(state), goal_hash=job.goal_hash,
             policy_version=POLICY_VERSION, input_commit=job.accepted_commit,
-            environment_digest=key, commands=commands, healthy=bool(state.source_aligned),
+            environment_digest=key, commands=command_suggestions(proposal['commands'], engine.profile), healthy=bool(state.source_aligned),
             versions={'sdk': self.config.sdk_version, 'cli': self.config.cli_version,
                       'worker_image': self.config.worker_image, 'harness': HARNESS_VERSION})
         manifest_ref = engine.put(state, manifest.model_dump(mode='json'), name='初始化清单')
@@ -851,7 +826,35 @@ class HarnessRuntime:
                                     expected_revision=job.revision)
         engine.event(state, 'harness.initialized', {'execution_id': execution.execution_id,
                                                  'initialization_ref': manifest_ref})
-        return await self.claim(engine, state)
+        return engine.output(state, 'harness_claim')
+
+    @staticmethod
+    def _initializer_input(engine, state, job):
+        writable = []
+        for path in engine.source['files']:
+            try:
+                engine.workspace.path(path, write=True)
+            except PermissionError:
+                continue
+            writable.append(path)
+        files = {'type': 'array', 'items': {'type': 'string'}, 'minItems': 1}
+        schema = {'type': 'object', 'properties': {'commands': {'type': 'array', 'items': {
+            'type': 'array', 'items': {'type': 'string'}}}, 'work_items': {'type': 'array', 'minItems': 1,
+            'items': {'type': 'object', 'properties': {'id': {'type': 'string'},
+                'title': {'type': 'string'}, 'depends_on': {'type': 'array', 'items': {'type': 'string'}},
+                'acceptance_refs': {'type': 'array', 'items': {'type': 'string'}},
+                'allowed_files': files, 'writable_files': files},
+                'required': ['id', 'title', 'depends_on', 'acceptance_refs', 'allowed_files', 'writable_files'],
+                'additionalProperties': False}}}, 'required': ['commands', 'work_items'],
+            'additionalProperties': False}
+        prompt = json.dumps({'goal': state.goal, 'input_commit': job.accepted_commit,
+            'acceptance_refs': job.acceptance_refs, 'allowed_files': list(engine.source['files']),
+            'writable_files': writable, 'approved_commands': engine.profile.commands,
+            'instruction': ('只读检查环境，提出依赖无环的最小增量计划；不得改变冻结验收项。'
+                '每个增量都必须修改源码，writable_files 至少一个且取自 writable_files；'
+                '验证、复现与回归由宿主在每个增量后独立执行，不要单列只做验证的增量。')},
+            ensure_ascii=False)
+        return prompt, schema
 
     async def claim(self, engine, state):
         job = self._check(engine, state)
@@ -934,9 +937,11 @@ class HarnessRuntime:
 
     async def _rebind(self, engine, workspace, source):
         await engine.browser.close()
-        await engine.runner.close()
+        previous = engine.runner
+        await previous.close()
         if self.rebind is not None:
             await self.rebind(engine, workspace, source)
+            self._carry_cleanup_errors(previous, engine.runner)
             return
         from tracefix.execution.browser import MCPBrowser
         from tracefix.execution.policy import Policy
@@ -945,7 +950,16 @@ class HarnessRuntime:
             raise RuntimeError('SDK Harness 需要宿主提供 Runner/browser 重建工厂')
         engine.workspace, engine.source = workspace, source
         engine.runner = DockerRunner(engine.profile, workspace, new_id('henv'))
+        self._carry_cleanup_errors(previous, engine.runner)
         engine.browser = MCPBrowser(engine.runner.browser_command(), Policy(engine.profile.allowed_origins))
+
+    @staticmethod
+    def _carry_cleanup_errors(previous, current):
+        """旧 Runner 未能清理的 Docker 资源随替换带到新 Runner，终态报告仍可见。"""
+        carried = list(getattr(previous, 'cleanup_errors', None) or [])
+        if carried and current is not previous:
+            current.cleanup_errors = carried + [item for item in getattr(current, 'cleanup_errors', None) or []
+                                                if item not in carried]
 
     async def code(self, engine, state):
         from tracefix.execution.candidate_export import SDKWorkspace, export_candidate, materialize_candidate
@@ -1006,7 +1020,13 @@ class HarnessRuntime:
         if not {edit.path for edit in proposal.edits} <= set(item.writable_files):
             raise PermissionError('SDK 候选越过当前增量文件授权')
         current = host['candidates'].get(session.session_id)
-        if not current or current['execution_id'] != execution.execution_id:
+        # 同一执行重入分两种：崩溃在换入后、状态保存前时稳定工作区仍是干净副本，可直接复用；
+        # 若上一轮 PATCH 已把同一候选应用进稳定工作区（如 correct_strategy 退回 DIAGNOSE 后重放冻结结果），
+        # 再次 apply 会因基准哈希不匹配失败，必须按 patch_base_commit 相同的基线判定并重新物化干净副本。
+        reusable = bool(current) and current['execution_id'] == execution.execution_id
+        if reusable and engine.workspace.diff(engine.source['workspace_repository']['head']):
+            reusable = False
+        if not reusable:
             target = engine.workspace.root.with_name('candidate-' + execution.execution_id)
             fresh = materialize_candidate(sdk_workspace, proposal, target)
             await engine.browser.close()
@@ -1158,7 +1178,7 @@ class HarnessRuntime:
                 outcome=None, harness_stage='coding'), 'harness_code')
         return engine.output(engine.changed(state, phase=Phase.FINALIZE,
             run_status=RunStatus.RUNNING, outcome=Outcome.FIX_VERIFIED,
-            harness_stage='handoff'), 'finalize')
+            harness_stage='handoff'), 'close_increment')
 
     async def accept(self, engine, state):
         job = self._check(engine, state)
@@ -1238,12 +1258,15 @@ class HarnessRuntime:
                                                expected_revision=job.revision)
             self.project(state)
             if job.status == 'COMPLETED':
-                return engine.output(state, 'end')
+                return engine.output(state, 'harness_finalize')
         self._check(engine, state, final=True)
         host = self._read(state)
         diff = cumulative_diff({path: bytes.fromhex(value) for path, value in host['origin_files'].items()},
                                engine.workspace.root, job.accepted_commit)
         diff_ref = engine.put(state, diff, 'diff', name='长期任务累计差异')
+        host['final_acceptance'] = {'run_id': state.run_id, 'cumulative_diff_ref': diff_ref,
+                                    'patch_hash': digest(diff.encode())}
+        self._write(state, host)
         try:
             record = await self.final_verifier(engine, state, job, diff_ref, digest(diff.encode()))
             record = VerificationRecord.model_validate(record)
@@ -1254,22 +1277,34 @@ class HarnessRuntime:
             job = self.store.finalize_job(job.job_id, ref, scope_id=state.scope_id,
                 expected_revision=job.revision, session_id=state.harness_session_id)
         except Exception as error:
-            current_job = self.job(state)
-            self.store.block_job(job.job_id, 'FINAL_ACCEPTANCE_FAILED', scope_id=state.scope_id,
-                                 expected_revision=current_job.revision)
-            engine.event(state, 'harness.gate.decided', {'passed': False,
-                'blocker': 'FINAL_ACCEPTANCE_FAILED', 'error_type': type(error).__name__,
-                'cumulative_diff_ref': diff_ref})
-            self.project(state)
-            return engine.output(state, 'end')
+            self._final_failure(engine, state, error, diff_ref)
+            return engine.output(state, 'harness_finalize')
         engine.event(state, 'harness.gate.decided', {'passed': job.status == 'COMPLETED',
             'final_verification_ref': ref, 'cumulative_diff_ref': diff_ref, 'quality': job.quality})
-        engine.put(state, {'job_id': job.job_id, 'status': job.status, 'quality': job.quality,
-            'origin_base_commit': job.origin_base_commit, 'accepted_commit': job.accepted_commit,
-            'cumulative_diff_ref': diff_ref, 'verification_ref': ref,
-            'increments': host['lineage'], 'blocker': job.blocker}, name='长期任务最终报告')
         self.project(state)
-        return engine.output(state, 'end')
+        return engine.output(state, 'harness_finalize')
+
+    def _final_failure(self, engine, state, error, diff_ref):
+        job = self.job(state)
+        if not job.stop_request_id and (job.status == 'RUNNING' or job.status == 'BLOCKED'
+                and job.blocker in {'FINAL_ACCEPTANCE_FAILED', 'TARGET_BASE_CHANGED'}):
+            job = self.store.block_job(job.job_id, 'FINAL_ACCEPTANCE_FAILED', scope_id=state.scope_id,
+                                       expected_revision=job.revision)
+        host = self._read(state)
+        host['final_acceptance']['error'] = sanitize(str(error))[:1500]
+        host['final_acceptance']['error_type'] = type(error).__name__
+        self._write(state, host)
+        engine.event(state, 'harness.gate.decided', {'passed': job.status == 'COMPLETED',
+            'blocker': job.blocker, 'error_type': type(error).__name__,
+            'cumulative_diff_ref': diff_ref})
+        self.project(state)
+
+    async def finalize(self, engine, state):
+        from tracefix.runtime.harness_reporting import finalize_report
+
+        await finalize_report(self, engine, state)
+        self.project(state)
+        return engine.output(engine.store.load(state.run_id, state.scope_id), 'end')
 
     async def _final_verification(self, engine, state, job, diff_ref, patch_hash):
         project = engine.scopes.projects[state.scope_id]

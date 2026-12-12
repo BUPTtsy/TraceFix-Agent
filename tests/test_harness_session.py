@@ -31,17 +31,18 @@ def test_session_tracks_current_increment_without_changing_console_identity(same
             session.state()
 
 
-async def test_finalize_rejects_stop_before_reading_or_committing_workspace():
+@pytest.mark.parametrize('method', ['finalize', 'close_increment'])
+async def test_finalize_rejects_stop_before_reading_or_committing_workspace(method):
     check = Mock(side_effect=HarnessConflict('停止意图已落盘'))
     engine = SimpleNamespace(harness=SimpleNamespace(_check=check))
     state = RunState(scope_id='scope', goal='goal', url='http://app.test', harness_job_id='job')
     with pytest.raises(HarnessConflict, match='停止意图'):
-        await Engine.finalize(engine, state, None)
+        await getattr(Engine, method)(engine, state, None)
     check.assert_called_once_with(engine, state)
 
 
 @pytest.mark.parametrize('boundary', ['verification', 'commit'])
-async def test_stop_during_final_verification_prevents_local_commit(tmp_path, monkeypatch, boundary):
+async def test_stop_during_increment_acceptance_prevents_local_commit(tmp_path, monkeypatch, boundary):
     engine, state = make_engine(tmp_path)
     state.harness_job_id = 'job'
     state.outcome = Outcome.FIX_VERIFIED
@@ -75,6 +76,7 @@ async def test_stop_during_final_verification_prevents_local_commit(tmp_path, mo
     monkeypatch.setattr(engine, 'runtime_verification_passed', verify)
     monkeypatch.setattr(engine, 'finish_source_findings', lambda *args, **kwargs: [])
     monkeypatch.setattr(engine, 'operation', operation)
+    engine.store.save(state)
     with pytest.raises(HarnessConflict, match='验收期间'):
-        await engine.finalize(state, None)
+        await engine.close_increment(state, None)
     branch.assert_not_called()

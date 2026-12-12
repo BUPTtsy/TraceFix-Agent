@@ -9,10 +9,13 @@ import io
 import json
 import os
 import re
+import tempfile
+from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlsplit
 
 from tracefix.execution.candidate_export import SDKWorkspace
+from tracefix.execution.ownership import owner_label_args
 from tracefix.execution.platforms import container_user, is_link, subprocess_options, terminate_tree
 from tracefix.runtime.contracts import digest
 from tracefix.agents.claude_sdk_adapter import ExecutionInspection, ExecutionResult, SdkExecutionRequest, StopReceipt
@@ -94,6 +97,70 @@ async def worker_capabilities(worker_image: str) -> frozenset[str]:
         return frozenset()
 
 
+# 容器退役回执：worker 容器删除后，宿主 control 目录里的这份回执是"写入者已停止"的唯一证明。
+# 所有恢复状态都在宿主 bind mount，容器本身不承载数据；control 对容器只读挂载。
+RETIREMENT_RECEIPT = 'container_retired.json'
+_EXECUTION_LABEL = 'tracefix.execution'
+_EPOCH_LABEL = 'tracefix.owner_epoch'
+
+
+def read_retirement_receipt(execution_dir: Path, execution_id: str) -> dict | None:
+    """读取退役回执；非普通文件（含链接）、非法 JSON 或 execution_id 不匹配一律视为无回执。"""
+    path = Path(execution_dir) / 'control' / RETIREMENT_RECEIPT
+    try:
+        if is_link(path) or not path.is_file():
+            return None
+        data = json.loads(path.read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict) or data.get('execution_id') != execution_id:
+        return None
+    return data
+
+
+def _write_retirement_receipt(execution_dir: Path, receipt: dict):
+    """临时文件 + os.replace 原子落盘，并在替换前 fsync，避免删除容器后回执丢失。"""
+    control = Path(execution_dir) / 'control'
+    handle, name = tempfile.mkstemp(dir=control, prefix=RETIREMENT_RECEIPT + '.', suffix='.tmp')
+    try:
+        with os.fdopen(handle, 'w', encoding='utf-8') as output:
+            json.dump(receipt, output, ensure_ascii=False)
+            output.flush()
+            os.fsync(output.fileno())
+        os.replace(name, control / RETIREMENT_RECEIPT)
+    except BaseException:
+        Path(name).unlink(missing_ok=True)
+        raise
+
+
+async def retire_worker_container(execution_dir: Path, record: dict, *, docker=_run_docker) -> bool:
+    """退役已停止的 worker 容器：先落回执，再按容器 Id 删除，确认不存在后返回 True。
+
+    record 为一条 `docker container inspect` 结果；仍在运行或缺少 execution 标签时不动作。
+    必须先落回执再删除：回执写入失败则保留容器；删除失败则回执与容器并存，
+    无害，因为 inspect 优先采信真实容器。按 Id 而非名字删除，避免误删同名的新容器。
+    """
+    state = record.get('State') or {}
+    labels = (record.get('Config') or {}).get('Labels') or {}
+    execution_id, container_id = labels.get(_EXECUTION_LABEL), record.get('Id')
+    if state.get('Running') is not False or not execution_id or not container_id:
+        return False
+    epoch = labels.get(_EPOCH_LABEL)
+    receipt = {'execution_id': execution_id, 'container_id': container_id,
+        'container_name': (record.get('Name') or '').lstrip('/') or None,
+        'owner_epoch': int(epoch) if isinstance(epoch, str) and epoch.isdecimal() else epoch,
+        'exit_code': state.get('ExitCode'), 'finished_at': state.get('FinishedAt'),
+        'retired_at': datetime.now(timezone.utc).isoformat()}
+    try:
+        _write_retirement_receipt(execution_dir, receipt)
+        await docker('rm', container_id, check=False)
+        # 真实 docker 对不存在的对象输出 []（stderr 报错且非零退出）；空输出不足以证明已删除
+        remaining = await docker('container', 'inspect', container_id, check=False)
+        return json.loads(remaining) == []
+    except (OSError, RuntimeError, ValueError, asyncio.TimeoutError):
+        return False
+
+
 class AgentExecutionRunner:
     def __init__(self, workspace: SDKWorkspace, *, network: str = '', egress_proxy: str = '',
                  credentials=None, stream_messages=False):
@@ -104,6 +171,8 @@ class AgentExecutionRunner:
         # 默认不逐条转发 SDK 消息（完整内容在 /state transcript）；能力探针需实时观察时显式开启。
         self.stream_messages = stream_messages
         self.container_name = ''
+        # 最近一次容器退役失败原因；退役是 best-effort，成功或未尝试时为 None
+        self.retirement_error = None
 
     def _environment(self, request=None):
         environment = _docker_environment()
@@ -121,6 +190,13 @@ class AgentExecutionRunner:
         return await _run_docker(*arguments, environment=environment or self._environment(),
                                  timeout=timeout, check=check)
 
+    def _check_owner_epoch(self, actual_epoch, subject):
+        """标签或回执携带的 epoch 晚于当前控制者（或非法）时拒绝，容器与回执路径共用。"""
+        expected_epoch = getattr(self, 'owner_epoch', None)
+        if (expected_epoch is not None and actual_epoch is not None
+                and (not str(actual_epoch).isdecimal() or int(actual_epoch) > expected_epoch)):
+            raise PermissionError('SDK worker ' + subject + ' owner epoch 晚于当前控制者')
+
     async def _inspect_container(self, execution_id):
         name = 'tf-sdk-' + execution_id.lower()
         output = await self._docker('container', 'inspect', name, check=False)
@@ -130,17 +206,45 @@ class AgentExecutionRunner:
             records = json.loads(output)
         except (TypeError, json.JSONDecodeError) as error:
             raise RuntimeError('SDK worker 容器检查回执无效') from error
+        if records == []:
+            # 真实 docker 对不存在的容器输出 []（stderr 报错），与空输出同为"容器不存在"
+            return None
         if len(records) != 1:
             raise RuntimeError('SDK worker 容器身份不唯一')
         labels = (records[0].get('Config') or {}).get('Labels') or {}
-        if labels.get('tracefix.execution') != execution_id:
+        if labels.get(_EXECUTION_LABEL) != execution_id:
             raise PermissionError('SDK worker 容器 execution 标签不匹配')
-        expected_epoch = getattr(self, 'owner_epoch', None)
-        actual_epoch = labels.get('tracefix.owner_epoch')
-        if (expected_epoch is not None and actual_epoch is not None
-                and (not str(actual_epoch).isdigit() or int(actual_epoch) > expected_epoch)):
-            raise PermissionError('SDK worker 容器 owner epoch 晚于当前控制者')
+        self._check_owner_epoch(labels.get(_EPOCH_LABEL), '容器')
         return records[0]
+
+    async def _labelled_absent(self, execution_id):
+        """确认不存在任何带该 execution 标签的容器（含异名）；docker 不可用时视为无法确认。
+
+        container inspect 对"不存在"与 daemon 故障都输出 []，只能靠 check=True 的 ps 区分。
+        """
+        try:
+            labelled = await self._docker('ps', '-aq', '--filter',
+                                          'label=' + _EXECUTION_LABEL + '=' + execution_id)
+        except RuntimeError:
+            return False
+        return not labelled.strip()
+
+    async def _retired_receipt(self, execution_id):
+        """容器不存在时的回退证明：有效退役回执，且没有任何同 execution 标签的容器（含异名）。"""
+        receipt = read_retirement_receipt(self.workspace.execution_dir, execution_id)
+        if receipt is None:
+            return None
+        self._check_owner_epoch(receipt.get('owner_epoch'), '退役回执')
+        return receipt if await self._labelled_absent(execution_id) else None
+
+    async def _retire_container(self, record):
+        """best-effort 退役已确认停止的容器；失败只记录原因，绝不影响执行结果或原异常。"""
+        self.retirement_error = None
+        try:
+            if not await retire_worker_container(self.workspace.execution_dir, record, docker=self._docker):
+                self.retirement_error = '容器退役未完成'
+        except Exception as error:
+            self.retirement_error = type(error).__name__ + ': ' + str(error)
 
     async def _wait_stopped(self, execution_id, timeout):
         deadline = asyncio.get_running_loop().time() + max(0, timeout)
@@ -152,28 +256,36 @@ class AgentExecutionRunner:
                 return record
             await asyncio.sleep(0.1)
 
-    async def inspect(self, execution_id):
-        record = await self._inspect_container(execution_id)
-        if record is None:
-            return ExecutionInspection(execution_id=execution_id, status='UNKNOWN', active=False)
-        state = record.get('State') or {}
-        active = state.get('Running') is True
+    def _stored_session_id(self):
         result_path = self.workspace.execution_dir / 'state' / 'result.json'
-        session_id = None
         if result_path.is_file() and not is_link(result_path):
             try:
-                session_id = ExecutionResult.model_validate_json(
+                return ExecutionResult.model_validate_json(
                     result_path.read_text(encoding='utf-8')).sdk_session_id
             except (OSError, ValueError):
                 pass
+        return None
+
+    async def inspect(self, execution_id):
+        record = await self._inspect_container(execution_id)
+        if record is None:
+            # 容器已退役（删除）：有效回执即写入者已停止的证明，否则无法确认
+            if await self._retired_receipt(execution_id) is None:
+                return ExecutionInspection(execution_id=execution_id, status='UNKNOWN', active=False)
+            return ExecutionInspection(execution_id=execution_id, status='STOPPED',
+                sdk_session_id=self._stored_session_id(), active=False)
+        active = (record.get('State') or {}).get('Running') is True
         return ExecutionInspection(execution_id=execution_id,
-            status='RUNNING' if active else 'STOPPED', sdk_session_id=session_id, active=active)
+            status='RUNNING' if active else 'STOPPED', sdk_session_id=self._stored_session_id(),
+            active=active)
 
     async def interrupt(self, execution_id, stop_request_id, grace_seconds=15):
         record = await self._inspect_container(execution_id)
         if record is None:
+            # 已退役容器与"已停止"分支一致：不再写 stop_receipt.json
+            retired = await self._retired_receipt(execution_id) is not None
             return StopReceipt(execution_id=execution_id, stop_request_id=stop_request_id,
-                interrupt_sent=False, writers_stopped=False, status='UNKNOWN')
+                interrupt_sent=False, writers_stopped=retired, status='STOPPED' if retired else 'UNKNOWN')
         state = record.get('State') or {}
         if state.get('Running') is not True:
             return StopReceipt(execution_id=execution_id, stop_request_id=stop_request_id,
@@ -191,7 +303,11 @@ class AgentExecutionRunner:
         if record is not None and (record.get('State') or {}).get('Running') is True:
             await self._docker('kill', name, check=False)
             record = await self._wait_stopped(execution_id, 5)
-        stopped = record is None or (record.get('State') or {}).get('Running') is False
+        if record is None:
+            # 容器中途消失（如被并发退役）须确认无同标签容器，避免把 daemon 故障误判为已停止
+            stopped = await self._labelled_absent(execution_id)
+        else:
+            stopped = (record.get('State') or {}).get('Running') is False
         receipt = StopReceipt(execution_id=execution_id, stop_request_id=stop_request_id,
             interrupt_sent=sent, writers_stopped=stopped,
             status='STOPPED' if stopped else 'INTERRUPTING' if sent else 'UNKNOWN')
@@ -206,7 +322,7 @@ class AgentExecutionRunner:
         """Preserve prior attempt artifacts before a resumed SDK execution."""
         execution_dir = self.workspace.execution_dir
         for name in ('state/result.json', 'linux_output_manifest.json', 'output_manifest.json',
-                     'control/stop_receipt.json'):
+                     'control/stop_receipt.json', 'control/' + RETIREMENT_RECEIPT):
             path = execution_dir / name
             if not path.exists() or is_link(path):
                 continue
@@ -326,6 +442,8 @@ class AgentExecutionRunner:
         command = ['docker', 'run', '--name', self.container_name, '--network', self.network,
             '--label', 'tracefix.execution=' + request.execution_id,
             '--label', 'tracefix.workspace=' + digest(str(workspace.source.resolve()))]
+        # 创建进程归属标签：供孤儿回收器判断创建者是否已死亡
+        command.extend(owner_label_args())
         owner_epoch = getattr(self, 'owner_epoch', None)
         if owner_epoch is not None:
             command.extend(['--label', 'tracefix.owner_epoch=' + str(owner_epoch)])
@@ -380,6 +498,7 @@ class AgentExecutionRunner:
         return manifest
 
     async def start(self, request, emit, *, _resume=False):
+        self.retirement_error = None
         if not _resume and request.execution_id != self.workspace.execution_dir.name:
             self.workspace = self.workspace.fork_execution(request.execution_id)
         await self._preflight(request)
@@ -451,6 +570,8 @@ class AgentExecutionRunner:
             self.cleanup_mountpoints()
             await self._capture_linux_manifest(request, 'output')
             self.workspace.freeze()
+            # 冻结完成后才退役：写入者已确认停止，容器不再承载任何恢复数据
+            await self._retire_container(inspection[0])
         result_path = self.workspace.execution_dir / 'state' / 'result.json'
         if is_link(result_path) or not result_path.is_file() or result_path.stat().st_nlink != 1:
             stop_path = self.workspace.execution_dir / 'control' / 'stop_receipt.json'

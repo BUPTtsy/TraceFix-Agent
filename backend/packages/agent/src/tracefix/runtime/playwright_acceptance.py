@@ -12,6 +12,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from tracefix.runtime.contracts import BrowserAction, TestSpec, digest
+from tracefix.execution.ownership import owner_label_args
 from tracefix.execution.platforms import subprocess_options, terminate_tree
 
 
@@ -123,7 +124,7 @@ class PlaywrightAcceptanceRunner:
             raise ValueError('Docker 网络不是当前 Run 的 internal 隔离网络')
         name = 'tf-acceptance-' + uuid.uuid4().hex
         command = ['docker', 'run', '--rm', '--init', '--name', name, '--network', runner.network,
-            '--label', 'tracefix.run=' + runner.run_id, '--label', 'tracefix.acceptance=true',
+            '--label', 'tracefix.run=' + runner.run_id, '--label', 'tracefix.acceptance=true', *owner_label_args(),
             '--user', '1000:1000', '--cap-drop=ALL', '--security-opt', 'no-new-privileges',
             '--read-only', '--tmpfs', '/tmp:rw,nosuid,nodev,size=256m',
             '--mount', self._mount(self.package_root, '/runner', readonly=True),

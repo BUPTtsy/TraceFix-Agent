@@ -383,3 +383,113 @@ async def test_increment_accept_retries_without_duplicate_commit_or_lost_lineage
     assert len(host['lineage']) == 2
     assert len({entry['commit'] for entry in host['lineage']}) == 2
     assert injected[0] == host['lineage'][0]['commit']
+
+
+def count_materializations(monkeypatch):
+    """记录每次物化验证副本的目标目录名（candidate-<execution_id>），用于区分“重新物化”与“复用”。"""
+    from tracefix.execution import candidate_export
+
+    original = candidate_export.materialize_candidate
+    targets = []
+
+    def counted(sdk_workspace, proposal, target):
+        targets.append(Path(target).name)
+        return original(sdk_workspace, proposal, target)
+
+    monkeypatch.setattr(candidate_export, 'materialize_candidate', counted)
+    return targets
+
+
+def trace_payloads(engine, run, kind):
+    return [event.get('payload', {}) for event in engine.store.trace(run.run_id, run.scope_id)
+            if event['type'] == kind]
+
+
+async def test_code_reentry_after_patch_applied_rematerializes_clean_copy_without_new_sdk_call(tmp_path, monkeypatch):
+    """同一已封存的 coder 执行在 PATCH 已应用后再次进入 harness_code（如 correct_strategy 退回 DIAGNOSE）。
+
+    稳定工作区已含上一轮补丁，若 code() 因 execution_id 相同而跳过物化，第二次 PATCH 会因
+    “基准哈希不匹配”被节点包装器阻断为 HARNESS_NODE_FAILED。修复后必须重新物化干净副本，
+    第二次 PATCH 正常应用，且重入不产生新的 SDK 调用。
+    """
+    engine, state, harness, executor = await create_harness_engine(tmp_path)
+    materialized = count_materializations(monkeypatch)
+    original_patch = engine.patch
+    rewound = []
+
+    async def patch_then_reenter_code(current, node):
+        output = await original_patch(current, node)
+        if rewound:
+            # 第二次 PATCH 已正常返回：不再跑 VERIFY/接纳/增量二，直接结束图以缩短用例。
+            return {**output, 'next_node': 'end'}
+        applied = RunState.model_validate(output['data'])
+        # 首次 PATCH 确已把候选应用进稳定工作区。
+        assert engine.workspace.diff(applied.patch_base_commit)
+        rewound.append(applied.run_id)
+        # 模拟恢复把阶段退回 DIAGNOSE：没有新反馈，下一个节点仍是 harness_code。
+        return engine.output(engine.changed(applied, phase=Phase.DIAGNOSE), 'harness_code')
+
+    engine.patch = patch_then_reenter_code
+    output = await engine.run(state)
+    job = harness.job(state)
+    assert rewound, '未触发同一执行的重入'
+    # 缺陷表现为 Job 被阻断为 HARNESS_NODE_FAILED、Run 暂停并带“基准哈希不匹配”。
+    assert job.status == 'RUNNING' and job.blocker is None, (job.status, job.blocker, output['data'].get('error'))
+    assert not output['data'].get('error')
+    assert output['data']['run_status'] == 'RUNNING'
+    # 重入不调用 SDK：只有 initializer 与增量一的一次 coder 执行。
+    assert [request.role for request in executor.requests] == ['initializer', 'coder']
+    run = engine.store.load(rewound[0], state.scope_id)
+    assert len(trace_payloads(engine, run, 'sdk.execution.started')) == 1
+    # 同一候选被应用两次，补丁哈希一致；同一执行的验证副本被物化两次（重入时重新物化干净副本）。
+    patches = trace_payloads(engine, run, 'patch.applied')
+    assert len(patches) == 2 and patches[0]['patch_hash'] == patches[1]['patch_hash']
+    assert len(materialized) == 2 and materialized[0] == materialized[1]
+    assert engine.workspace.read('src/value.ts') == 'export const persisted = true;\n'
+    assert digest(engine.workspace.diff(run.patch_base_commit).encode()) == run.patch_hash
+
+
+async def test_code_reentry_with_clean_workspace_skips_rematerialization(tmp_path, monkeypatch):
+    """崩溃恢复：物化并换入验证副本后、状态保存前重入同一执行，稳定工作区是干净的，不得再次物化。"""
+    engine, state, harness, executor = await create_harness_engine(tmp_path)
+    materialized = count_materializations(monkeypatch)
+    original_code = HarnessRuntime.code
+    crashed = []
+
+    class InjectedCrash(Exception):
+        pass
+
+    async def crash_once_after_swap(self, current_engine, current):
+        if crashed:
+            return await original_code(self, current_engine, current)
+        original_put = current_engine.put
+
+        def crash_on_candidate(active, value, *args, **kwargs):
+            if kwargs.get('name') == 'SDK实际候选':
+                raise InjectedCrash('换入后、状态保存前崩溃')
+            return original_put(active, value, *args, **kwargs)
+
+        with monkeypatch.context() as patched:
+            patched.setattr(current_engine, 'put', crash_on_candidate)
+            with pytest.raises(InjectedCrash):
+                await original_code(self, current_engine, current)
+        crashed.append(current_engine.workspace.root)
+        archives = len(list(current_engine.workspace.root.parent.glob('archived-*')))
+        assert archives == 1
+        assert not current_engine.workspace.diff(current_engine.source['workspace_repository']['head'])
+        # 进程重启后从 store 恢复已持久化的状态（崩溃前 _execute 已保存执行身份）。
+        output = await original_code(self, current_engine, current_engine.store.load(current.run_id, current.scope_id))
+        # 重入复用已换入的干净副本：没有第二次物化，也没有新的归档目录。
+        assert len(list(current_engine.workspace.root.parent.glob('archived-*'))) == archives
+        # 重入已正常产出候选：不再继续后续节点，直接结束图以缩短用例。
+        return {**output, 'next_node': 'end'}
+
+    monkeypatch.setattr(HarnessRuntime, 'code', crash_once_after_swap)
+    output = await engine.run(state)
+    job = harness.job(state)
+    assert crashed
+    assert job.status == 'RUNNING' and job.blocker is None, (job.status, job.blocker, output['data'].get('error'))
+    assert output['data']['phase'] == Phase.PATCH and output['data']['patch_ref']
+    assert [request.role for request in executor.requests] == ['initializer', 'coder']
+    # 崩溃前物化过一次；干净重入复用换入的副本，没有第二次物化。
+    assert len(materialized) == 1

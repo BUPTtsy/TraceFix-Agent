@@ -6,6 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from tracefix.execution.ownership import owner_label_args
 from tracefix.execution.runner import DockerRunner
 from tracefix.config import Profile
 from tracefix.runtime.contracts import Outcome, Phase, RunStatus, Validation, digest
@@ -111,6 +112,15 @@ async def test_docker_runner_rejects_wrong_live_image_or_run_identity(tmp_path):
 APP_IMAGE = 'sha256:' + 'a' * 64
 BROWSER_IMAGE = 'sha256:' + 'b' * 64
 OTHER_IMAGE = 'sha256:' + 'c' * 64
+
+
+def close_calls(runner):
+    """close() 的 Docker 调用序列：先删容器，再按标签兜底，随后卷和网络（含残留 endpoint 查询）。"""
+    return [('rm', '-f', '-v', runner.name), ('rm', '-f', '-v', runner.name + '-browser'),
+            ('rm', '-f', '-v', runner.name + '-prepare'),
+            ('ps', '-aq', '--filter', 'label=tracefix.run=' + runner.run_id),
+            ('volume', 'rm', runner.dependency_volume),
+            ('network', 'inspect', runner.network), ('network', 'rm', runner.network)]
 
 
 def container_records(runner):
@@ -270,12 +280,7 @@ async def test_cleanup_retains_pins_for_continuation_but_live_never_falls_back(d
 
     runner.docker = docker
     await runner.close()
-    assert calls == [
-        ('rm', '-f', '-v', runner.name),
-        ('rm', '-f', runner.name + '-browser'),
-        ('volume', 'rm', runner.dependency_volume),
-        ('network', 'rm', runner.network),
-    ]
+    assert calls == close_calls(runner)
     assert not runner._started and runner.actual_digest == ''
     assert runner.resolved_image_ids == {'app': APP_IMAGE, 'browser': BROWSER_IMAGE}
     expected = digest({'profile': runner.profile.model_dump(), 'image_ids': [APP_IMAGE, BROWSER_IMAGE]})
@@ -302,16 +307,11 @@ async def test_start_failure_removes_dependency_volume_and_cleanup_is_idempotent
     with pytest.raises(RuntimeError, match='app start failed'):
         await runner.start(digest(runner.workspace.require_repository_snapshot()))
     assert (('volume', 'create', '--label', 'tracefix.run=' + runner.run_id,
-             runner.dependency_volume), {}) in calls
+             *owner_label_args(), runner.dependency_volume), {}) in calls
     calls.clear()
     await runner.close()
     await runner.close()
-    expected = [
-        (('rm', '-f', '-v', runner.name), {'check': False}),
-        (('rm', '-f', runner.name + '-browser'), {'check': False}),
-        (('volume', 'rm', runner.dependency_volume), {'check': False}),
-        (('network', 'rm', runner.network), {'check': False}),
-    ]
+    expected = [(args, {'check': False}) for args in close_calls(runner)]
     assert calls == expected * 2
     assert not runner._started and runner.actual_digest == ''
 

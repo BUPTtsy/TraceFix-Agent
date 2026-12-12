@@ -12,6 +12,7 @@ dist/
 evals/generated/
 training/checkpoints/
 docs/*
+!docs/eight-node-workflow.md
 !docs/tracefix-globex-guidance/
 !docs/tracefix-globex-guidance/**
 !docs/产品说明手册/
@@ -22,6 +23,8 @@ docs/产品说明手册/03-Agent运行时/*
 artifacts/
 vendor/
 tests/*
+!tests/test_workflow_graph.py
+!tests/test_workflow_checkpoint.py
 !tests/conftest.py
 !tests/test_gateway_streaming.py
 !tests/test_architecture_repairs.py
@@ -87,6 +90,7 @@ pytest_*.txt
 .tqKB3/
 # pytest 短 basetemp 目录/日志（通配，避免每换一个名字就漏）
 .tq*/
+/.t8-*/
 .tq*.log
 .tqC0/
 .tqC1/

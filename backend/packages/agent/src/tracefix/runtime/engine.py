@@ -5,19 +5,15 @@ import asyncio
 import base64
 import copy
 import dataclasses
-import html
 import json
 import os
 import re
 import time
 from collections import Counter
-from contextlib import ExitStack
 from pathlib import Path
-from typing import TypedDict
 
-from langgraph.graph import END, START, StateGraph
-from langgraph.types import Command, interrupt
-from langgraph.errors import GraphInterrupt, GraphRecursionError
+from langgraph.types import interrupt
+from langgraph.errors import GraphInterrupt
 
 from tracefix.execution.browser import (MCPActionNotDispatched, MCPActionUnknown, MCPConnectionError, assertions,
     resolve_locator, validate_spec_observation)
@@ -47,15 +43,10 @@ from tracefix.runtime.recovery import (RecoveryAction, RecoveryCause, RecoveryCo
 from tracefix.runtime.checks import make_check_plan, oracle_ready, scope_matches, summarize_checks
 from tracefix.knowledge.assembler import ContextAssembler, ContextWindowError
 from tracefix.storage.artifacts import redact, sanitize
-from tracefix.storage.presentation import label, readable, report_page
-from tracefix.storage.reporting import collect_issues, collect_report_images, with_check_report
+from tracefix.storage.presentation import label
+from tracefix.runtime.workflow_graph import GraphState
 from tracefix.storage.store import UnknownOperation
 from tracefix.messages import error_message, exception_traceback
-
-
-class GraphState(TypedDict):
-    data: dict
-    next_node: str
 
 
 class ActionBusinessFailure(ValueError):
@@ -1874,186 +1865,9 @@ class Engine:
         return current_ref
 
     def _graph(self, saver):
-        graph = StateGraph(GraphState)
-        names = ['prelude', 'prepare', 'decide', 'execute', 'explore_gate', 'reproduce',
-                 'check_suite', 'patch', 'verify', 'paused', 'finalize',
-                 'harness_initialize', 'harness_claim', 'harness_code', 'harness_review',
-                 'harness_accept', 'harness_final']
-        for name in names:
-            async def wrapped(data, node=name):
-                s = RunState(**data['data'])
-                # Usage committed before a crash takes precedence over old graph state.
-                saved = self.store.load(s.run_id, s.scope_id)
-                s.guidance = saved.guidance
-                s.guidance_constraints = saved.guidance_constraints
-                for metric in ('model_calls', 'browser_actions', 'patches', 'subtasks', 'tokens', 'cost_usd'):
-                    setattr(s.budget, metric, max(getattr(s.budget, metric), getattr(saved.budget, metric)))
-                try:
-                    return await getattr(self, node)(s, data.get('next_node', 'prepare'))
-                except UnknownOperation as e:
-                    if s.harness_job_id:
-                        job = self.harness.job(s)
-                        self.harness.store.block_job(job.job_id, 'EXTERNAL_OPERATION_UNKNOWN',
-                            scope_id=s.scope_id, expected_revision=job.revision)
-                        current = self.changed(self.store.load(s.run_id, s.scope_id),
-                            run_status=RunStatus.PAUSED, error=str(e),
-                            error_details={'status': 'UNKNOWN_OPERATION', 'requires_manual_review': True})
-                        self.harness.project(current)
-                        return self.output(current, 'end')
-                    if s.execution_mode == 'batch':
-                        s = self.finish_error(self.store.load(s.run_id, s.scope_id), e, details={
-                            'status': 'UNKNOWN_OPERATION', 'category': 'missing_receipt',
-                            'requires_manual_review': True})
-                        self.event(s, 'run.error', {'error': s.error,
-                            'status': s.run_status, 'error_details': s.error_details})
-                        return self.output(s, 'finalize')
-                    # 节点可能已经提交过变更，终止写入以持久化的最新版本为基准。
-                    s = self.changed(self.store.load(s.run_id, s.scope_id),
-                                     run_status=RunStatus.PAUSED, error='UNKNOWN_OPERATION（未知操作）：'+str(e),
-                                     error_details={'status': 'UNKNOWN_OPERATION',
-                                         'category': 'missing_receipt',
-                                         'requires_manual_review': True})
-                    return {'data': s.model_dump(mode='json'), 'next_node': 'paused'}
-                except GraphInterrupt:
-                    raise
-                except Exception as e:
-                    if s.harness_job_id:
-                        job = self.harness.job(s)
-                        if job.status == 'RUNNING':
-                            self.harness.store.block_job(job.job_id, 'HARNESS_NODE_FAILED',
-                                scope_id=s.scope_id, expected_revision=job.revision)
-                        current = self.store.load(s.run_id, s.scope_id)
-                        if str(current.run_status) in {'COMPLETED', 'FAILED', 'CANCELLED', 'ABNORMAL', 'SUPERSEDED'}:
-                            return self.output(current, 'end')
-                        current = self.changed(current, run_status=(RunStatus.PAUSED
-                            if self.harness.job(s).status in {'STOPPING', 'STOPPED', 'BLOCKED'} else RunStatus.FAILED),
-                            error=sanitize(error_message(e))[:1500],
-                            error_details={'source': 'harness', 'node': node,
-                                'type': type(e).__name__, 'requires_manual_review': True})
-                        self.event(current, 'run.error', {'error': current.error,
-                            'error_details': current.error_details})
-                        self.harness.project(current)
-                        return self.output(current, 'end')
-                    if node == 'finalize':
-                        raise
-                    if isinstance(e, ContextWindowError) or getattr(e, 'status', None) == 'UNKNOWN_OPERATION':
-                        if s.execution_mode == 'batch':
-                            s = self.finish_error(s, e, details={
-                                **getattr(e, 'details', {}),
-                                'status': getattr(e, 'status', 'PAUSED'),
-                                'category': getattr(e, 'category', 'runtime')})
-                            self.event(s, 'run.error', {'error': s.error,
-                                'status': s.run_status, 'error_details': s.error_details})
-                            return self.output(s, 'finalize')
-                        error_details = {**getattr(e, 'details', {}), 'status': getattr(e, 'status', 'PAUSED'),
-                                         'category': getattr(e, 'category', 'runtime')}
-                        if isinstance(e, (MCPConnectionError, MCPActionUnknown)):
-                            error_details.setdefault('source', 'browser')
-                        elif isinstance(e, ModelError):
-                            error_details.setdefault('source', 'model')
-                        s = self.changed(self.store.load(s.run_id, s.scope_id),
-                            run_status=RunStatus.PAUSED, error=sanitize(error_message(e)),
-                            error_details={**error_details, 'requires_manual_review': True})
-                        self.event(s, 'run.error', {'error': s.error, 'error_details': s.error_details})
-                        return self.output(s, 'paused')
-                    if s.execution_mode == 'batch' and getattr(e, 'tracefix_operation_id', None):
-                        s = self.finish_error(s, e, details={
-                            'status': 'UNKNOWN_OPERATION', 'category': 'missing_receipt',
-                            'operation_id': e.tracefix_operation_id,
-                            'requires_manual_review': True})
-                        self.event(s, 'run.error', {'error': s.error,
-                            'status': s.run_status, 'error_details': s.error_details})
-                        return self.output(s, 'finalize')
-                    current = self.store.load(s.run_id, s.scope_id)
-                    signature = self._error_signature(e)
-                    s = self.changed(current, last_error_signature=signature,
-                                     loop_error_signatures=current.loop_error_signatures + [signature])
-                    _, _, loop_signals = self._loop_assessment(s)
-                    if (loop_signals
-                            and not (isinstance(e, (ModelError, MCPConnectionError, MCPActionUnknown))
-                            and e.status in {'UNKNOWN_OPERATION', 'WAITING_NETWORK'})):
-                        s = await self._mark_loop(s, self._loop_state_fingerprint(s), [], loop_signals)
-                        return self.output(s, 'finalize' if s.outcome == Outcome.LOOP_DETECTED else 'prelude')
-                    error_details = None
-                    if isinstance(e, (ModelError, MCPConnectionError, MCPActionUnknown)):
-                        error_details = redact({**e.details, 'status': e.status,
-                            'category': e.category, 'type': type(e).__name__,
-                            'source': 'model' if isinstance(e, ModelError) else 'browser'})
-                        if e.status in {'UNKNOWN_OPERATION', 'WAITING_NETWORK'}:
-                            if s.execution_mode == 'batch':
-                                s = self.finish_error(self.store.load(s.run_id, s.scope_id), e,
-                                    details=error_details)
-                                self.event(s, 'run.error', {'error': s.error,
-                                    'status': s.run_status, 'error_details': s.error_details})
-                                return self.output(s, 'finalize')
-                            safe_unsent_model_retry = (
-                                isinstance(e, ModelError) and e.status == 'WAITING_NETWORK'
-                                and e.details.get('request_status') == 'not_sent'
-                                and not e.details.get('requires_manual_review', False)
-                                and not e.details.get('requires_new_run', False))
-                            error_details['requires_manual_review'] = not safe_unsent_model_retry
-                            s = self.changed(self.store.load(s.run_id, s.scope_id),
-                                run_status=RunStatus.PAUSED,
-                                error=sanitize(f'{label(e.status)}（{type(e).__name__}）：{error_message(e)}')[:1500],
-                                error_details=error_details)
-                            self.event(s, 'run.error', {'error': s.error,
-                                'status': s.run_status, 'error_details': error_details})
-                            return self.output(s, 'paused')
-                        if s.execution_mode == 'batch' and not isinstance(e, ModelOutputError):
-                            s = self.finish_error(self.store.load(s.run_id, s.scope_id), e,
-                                details=error_details)
-                            self.event(s, 'run.error', {'error': s.error,
-                                'status': s.run_status, 'error_details': s.error_details})
-                            return self.output(s, 'finalize')
-                    if isinstance(e, ReplayUnbound):
-                        if s.patch_hash:
-                            s = self.changed(s, phase=Phase.FINALIZE, outcome=Outcome.INCONCLUSIVE,
-                                             replay_index=0, pending_action=None,
-                                             error=sanitize(f'{type(e).__name__}: {error_message(e)}')[:1500],
-                                             error_details={'terminal_reason': 'frozen_replay_unbound'})
-                            self.event(s, 'run.error', {'error': s.error, 'error_details': s.error_details})
-                            return self.output(s, 'finalize')
-                        target = Phase.EXPLORE if s.phase == Phase.REPRODUCE else Phase.DIAGNOSE
-                        s = self.changed(s, phase=target, replay_plan_ref=None,
-                                         exploration_plan_ref=None, reproduction_plan_frozen=False,
-                                         replay_index=0, pending_action=None,
-                                         error=sanitize(f'{type(e).__name__}: {error_message(e)}')[:1500])
-                        self.event(s, 'run.error', {'error': s.error, 'error_details': error_details,
-                                                    'action': '重新录制重放计划'})
-                        return self.output(s, 'prelude')
-                    if (isinstance(e, (ModelOutputError, BudgetExceeded))
-                            or s.execution_mode == 'batch' and isinstance(e, ValueError)):
-                        current = self.store.load(s.run_id, s.scope_id)
-                        s = self.changed(current, error=sanitize(f'{type(e).__name__}: {error_message(e)}')[:1500],
-                                         error_details={'feedback': '输出未通过校验，请依据错误重新输出'},
-                                         pending_action=None)
-                        self.event(s, 'run.error', {'error': s.error, 'error_details': s.error_details,
-                                                    'action': '反馈给模型并重试'})
-                        return self.output(s, 'prelude')
-                    if isinstance(e, PermissionError):
-                        s = self.changed(s, error=sanitize(f'{type(e).__name__}: {error_message(e)}')[:1500],
-                                         error_details={'feedback': '该动作被策略拒绝，请根据原因重新决策',
-                                                        **(e.details if isinstance(e, GuidanceRejected) else {})},
-                                         pending_action=None)
-                        self.event(s, 'run.error', {'error': s.error, 'error_details': s.error_details,
-                                                    'action': '反馈给模型'})
-                        return self.output(s, 'prelude')
-                    current = self.store.load(s.run_id, s.scope_id)
-                    if s.execution_mode == 'batch':
-                        s = self.finish_error(current, e)
-                        self.event(s, 'run.error', {'error': s.error,
-                            'status': s.run_status, 'error_details': s.error_details})
-                        return self.output(s, 'finalize')
-                    s = self.changed(current, run_status=RunStatus.PAUSED,
-                                     error=sanitize(f'{type(e).__name__}: {error_message(e)}')[:1500],
-                                     error_details=error_details or {'requires_manual_review': True},
-                                     pending_action=None)
-                    self.event(s, 'run.error', {'error': s.error, 'error_details': s.error_details})
-                    return self.output(s, 'paused')
-            graph.add_node(name, wrapped)
-            graph.add_conditional_edges(name, lambda data: data['next_node'], {n: n for n in names} | {'end': END})
-        graph.add_edge(START, 'prelude')
-        return graph.compile(checkpointer=saver)
+        from tracefix.runtime.workflow_graph import build_workflow
+
+        return build_workflow(self, saver)
 
     def output(self, s, next_node):
         return {'data': s.model_dump(mode='json'), 'next_node': next_node}
@@ -2074,6 +1888,8 @@ class Engine:
         if s.harness_job_id:
             if self.harness is None:
                 raise RuntimeError('SDK Job 缺少持久化 Harness 执行入口')
+            if s.phase == Phase.FINALIZE and s.harness_stage == 'handoff' and s.outcome == Outcome.FIX_VERIFIED:
+                return 'close_increment'
             if s.harness_stage == 'initialize' and s.phase != Phase.PREPARE:
                 return 'harness_initialize'
             if s.phase == Phase.DIAGNOSE and not (s.check_suite_stage and not s.check_suite_completed):
@@ -3200,252 +3016,29 @@ class Engine:
         return self.output(s, 'prelude')
 
     async def finalize(self, s, _):
-        if s.harness_job_id:
-            self.harness._check(self, s)
-        if s.outcome == Outcome.NO_BUG_FOUND and not self.rules_fully_checked(s, Phase.EXPLORE):
-            s = self.changed(s, outcome=Outcome.INCONCLUSIVE,
-                error='必检规则覆盖不足，不能输出 NO_BUG_FOUND')
-        if s.outcome is None:
-            s = self.changed(s, outcome=Outcome.INCONCLUSIVE,
-                             error=s.error or '未形成确定性验收结论')
-        diff_error = None
-        try:
-            diff_text = self.workspace.diff(s.patch_base_commit or 'HEAD')
-        except Exception as e:
-            diff_text = ''
-            diff_error = sanitize(error_message(e))[:300]
-        diff_ref = self.put(s, diff_text, 'diff', name='最终候选补丁差异')
-        patch_available = bool(diff_text.strip())
-        verified = False
-        if s.outcome == Outcome.FIX_VERIFIED:
-            try:
-                self.require_repair_rule_coverage(s)
-                verified = (patch_available and digest(diff_text.encode()) == s.patch_hash
-                            and self.rules_fully_checked(s, Phase.VERIFY)
-                            and (not s.repair_source or s.reproduced)
-                            and self.source_acceptance_ready(s)
-                            and self.source_rule_trials_passed(s)
-                            and s.error != '用户已取消'
-                            and await self.runtime_verification_passed(s))
-            except (OSError, ValueError, KeyError):
-                verified = False
-            if s.harness_job_id:
-                self.harness._check(self, s)
-            if not verified:
-                s = self.changed(s, outcome=Outcome.INFRA_FAILURE,
-                    error='最终运行环境、补丁或验证证据已失效，无法输出已验证修复',
-                    error_details={'terminal_reason': 'final_verification_invalid',
-                                   'patch_export_error': diff_error})
-        repair_commit = None
-        if verified and s.harness_job_id and not s.local_branch:
-            action = {'action': 'local_commit', 'branch': 'tracefix/'+s.run_id}
-            try:
-                async def commit():
-                    if s.harness_job_id:
-                        self.harness._check(self, s)
-                    branch = self.workspace.branch(action['branch'])
-                    if digest(self.workspace.diff(s.patch_base_commit).encode()) != s.patch_hash:
-                        raise PermissionError('提交后的候选补丁与验证证据不一致')
-                    return {'branch': branch, 'commit': self.workspace.head()}
-                receipt = await self.operation(s, 'local.commit', action, commit)
-                s = self.changed(s, local_branch=receipt['branch'])
-                repair_commit = receipt['commit']
-            except Exception as error:
-                if s.harness_job_id:
-                    self.harness._check(self, s)
-                verified = False
-                patch_verification = 'unverified' if patch_available else 'none'
-                s = self.changed(s, outcome=Outcome.INFRA_FAILURE,
-                    error='已验证候选无法创建本地提交',
-                    error_details={'terminal_reason': 'local_commit_failed',
-                                   'reason': sanitize(error_message(error))[:300]})
-        elif verified and s.local_branch:
-            repair_commit = self.workspace.head()
-        if verified:
-            verified = await self.runtime_verification_passed(s)
-            if s.harness_job_id:
-                self.harness._check(self, s)
-            if not verified:
-                s = self.changed(s, outcome=Outcome.INFRA_FAILURE,
-                    error='本地提交后的运行环境、补丁或验证证据已失效，拒绝输出已验证修复',
-                    error_details={'terminal_reason': 'final_verification_invalid'})
-        patch_verification = ('verified' if verified else 'unverified' if patch_available else 'none')
-        try:
-            source_findings = self.finish_source_findings(s, verified=verified)
-        except (OSError, ValueError, KeyError) as error:
-            source_findings = []
-            if verified:
-                verified = False
-                s = self.changed(s, outcome=Outcome.INFRA_FAILURE,
-                    error='来源 Finding 或证据已变化，拒绝回写已验证修复',
-                    error_details={'integration_blocker': 'finding_source_invalid', 'reason': str(error)})
-                patch_verification = 'unverified' if patch_available else 'none'
-        summaries = {
-            Outcome.FIX_VERIFIED: '修复补丁通过全部确定性验证，可供后续流程消费。',
-            Outcome.NO_BUG_FOUND: '本次测试规范未发现缺陷，未生成修复补丁。',
-            Outcome.BUG_CONFIRMED: '缺陷已稳定复现；仅测试模式未执行修复。',
-            Outcome.REPAIR_EXHAUSTED: '补充上下文并多次追问后仍未形成有效修复，已输出最终结果。',
-            Outcome.LOOP_DETECTED: '检测到重复状态或操作循环，已终止并输出最终结果。',
-            Outcome.INFRA_FAILURE: '模型调用、浏览器或运行环境发生重大异常，已输出失败结果。',
-            Outcome.POLICY_BLOCKED: '运行被执行策略阻止，已输出最终结果。',
-            Outcome.INCONCLUSIVE: '现有证据不足以得出确定性验收结论，已输出最终结果。',
-        }
-        result_summary = summaries.get(s.outcome, str(s.outcome))
-        if s.mode == 'test' and s.check_plan_ref:
-            result_summary = '检查套件已完成，逐项检测结果为 ' + str(s.overall_status or 'INCONCLUSIVE') + '；检测问题直接报告。'
-        if patch_available and patch_verification != 'verified':
-            result_summary += ' 已导出候选补丁，但该补丁尚未通过全部验证。'
-        if s.error:
-            result_summary += ' 原因：' + s.error
-        cleanup = []
-        for name, fn in [('browser', self.browser.close), ('sandbox', self.runner.close)]:
-            try:
-                await fn()
-            except Exception as e:
-                cleanup.append(label(name) + '：' + sanitize(error_message(e))[:300])
-        status = (RunStatus.SUPERSEDED if s.superseded_by_run_id else
-                  RunStatus.CANCELLED if s.error == '用户已取消' else
-                  RunStatus.ABNORMAL if s.outcome == Outcome.LOOP_DETECTED else
-                  RunStatus.FAILED if s.overall_status == 'FAILED' else
-                  RunStatus.FAILED if s.outcome in {Outcome.INFRA_FAILURE, Outcome.POLICY_BLOCKED, Outcome.REPAIR_EXHAUSTED}
-                  or isinstance(s.error, str) and s.error.startswith('ModelOutputError:') else RunStatus.COMPLETED)
-        report = {'schema_version': s.schema_version, 'run_id': s.run_id, 'scope_id': s.scope_id,
-                  'run_status': status, 'mode': s.mode, 'execution_mode': s.execution_mode,
-                  'goal': s.goal, 'parent_run_id': s.parent_run_id,
-                  'continuation_instruction': s.continuation_instruction,
-                  'continuation_count': s.continuation_count,
-                  'abnormal_termination': s.abnormal_termination,
-                  'continuation_markers': s.continuation_markers,
-                  'guidance': [entry.model_dump(mode='json') for entry in s.guidance],
-                  'guidance_constraints': [entry.model_dump(mode='json') for entry in s.guidance_constraints],
-                  'superseded_by_run_id': s.superseded_by_run_id,
-                  'inherited_evidence_refs': s.inherited_evidence_refs,
-                  'remote_config': s.remote_config,
-                  'outcome': s.outcome, 'reproduced': s.reproduced,
-                  'patch_hash': s.patch_hash, 'branch': s.local_branch, 'merged': False,
-                  'patch_base_commit': s.patch_base_commit,
-                  'repair_commit': repair_commit,
-                  'patch_diff_ref': diff_ref, 'patch_available': patch_available,
-                  'patch_verification': patch_verification, 'patch_export_error': diff_error,
-                  'result_summary': result_summary,
-                  'budget': s.budget.model_dump(), 'evidence_refs': [reference for reference in s.evidence_refs
-                      if not re.search(r'模型|推理|上下文|指令|记忆|源码|状态|事件', reference)],
-                  'execution_backend': type(self.runner).__name__, 'source_manifest': s.source_manifest,
-                  'environment_digest': s.environment_digest, 'baseline_validation_refs': s.baseline_validation_refs,
-                   'validation_refs': s.validation_refs, 'error': s.error,
-                   'error_details': s.error_details, 'cleanup_errors': cleanup,
-                   'model_exchange_refs': s.model_exchange_refs,
-                   'reasoning_refs': s.reasoning_refs,
-                   'context_manifest_refs': s.context_manifest_refs,
-                   'compaction_refs': s.compaction_refs,
-                  'project_id': s.project_id or s.scope_id, 'repo_id': self.rule_scope(s)['repo_id'],
-                  'rule_ids': s.rule_ids, 'additional_rule_ids': s.additional_rule_ids,
-                  'rule_snapshot_ref': s.rule_snapshot_ref, 'rule_snapshot_hash': s.rule_snapshot_hash,
-                  'rule_refs': s.rule_refs, 'rule_coverage': s.rule_coverage,
-                  'repair_source': s.repair_source.model_dump(mode='json') if s.repair_source else None,
-                  'source_findings': [finding.model_dump(mode='json') for finding in source_findings],
-                  'finding_acceptance': {'acceptance_hash': s.finding_acceptance_hash,
-                      'configuration_ref': s.finding_acceptance_ref,
-                      'baseline_confirmed': self.source_acceptance_ready(s) if s.finding_acceptance_ref else None,
-                      'verification_passed': self.finding_acceptance_verified(s) if s.finding_acceptance_ref else None,
-                      'evidence_refs': list(s.finding_acceptance_evidence_refs)},
-                  'agent_instructions_ref': s.agent_instructions_ref,
-                  'agent_instructions_hash': s.agent_instructions_hash,
-                  'agent_instructions_path': s.agent_instructions_path,
-                  'limits': '未发现问题仅适用于本次测试规范覆盖的范围。修复通过仅代表本地验证通过，不代表已合并或发布。'}
-        if s.check_plan_ref:
-            try:
-                report = with_check_report(report,
-                    check_plan=[item.model_dump(mode='json') for item in self.check_plan(s).items],
-                    check_results=[self.get(s, reference) for reference in s.check_result_refs])
-                report.update(check_plan_ref=s.check_plan_ref, check_plan_hash=s.check_plan_hash,
-                    check_result_refs=s.check_result_refs, initial_check_result_refs=s.initial_check_result_refs,
-                    check_suite_stage=s.check_suite_stage)
-                initial = with_check_report({}, check_plan=report['check_plan'],
-                    check_results=[self.get(s, reference) for reference in s.initial_check_result_refs])
-                report.update(initial_check_results=initial['check_results'],
-                              initial_check_summary=initial['check_summary'])
-            except (OSError, ValueError, KeyError, TypeError) as error:
-                report.update(overall_status='FAILED', check_results_error=sanitize(str(error))[:1500])
-        try:
-            snapshot = self._rule_snapshot(s)
-            report['rule_snapshot'] = snapshot.model_dump(mode='json') if snapshot else None
-            report['findings'] = [finding.model_dump(mode='json') for finding in
-                self.rule_library.findings(run_id=s.run_id, scope_id=s.scope_id)] if self.rule_library else [
-                event['payload']['finding'] for event in self.store.trace(s.run_id, s.scope_id)
-                if event['type'] == 'finding.created' and event['payload'].get('finding')]
-        except (OSError, ValueError, KeyError) as error:
-            report['rules_error'] = sanitize(str(error))[:1500]
-        report['provenance'] = {'scope_id': s.scope_id, 'project_id': s.project_id or s.scope_id,
-            'repo_id': self.rule_scope(s)['repo_id'], 'run_id': s.run_id,
-            'repo_snapshot_ref': s.repo_snapshot_ref, 'source_manifest': s.source_manifest,
-            'base_commit': self.source.get('commit'), 'patch_base_commit': s.patch_base_commit,
-            'rule_snapshot_hash': s.rule_snapshot_hash, 'rule_snapshot_ref': s.rule_snapshot_ref,
-            'finding_ids': [item['id'] for item in report.get('findings', [])],
-            'repair_source': report['repair_source'], 'patch_hash': s.patch_hash,
-            'finding_acceptance': report['finding_acceptance'],
-            'verification_refs': list(s.validation_refs), 'check_result_refs': list(s.check_result_refs),
-            'evidence_refs': list(s.evidence_refs), 'verified': verified}
-        report['behavior_scenarios_error'] = None
-        if s.test_spec_ref:
-            try:
-                report['behavior_scenarios'] = [scenario.id for scenario in self.spec(s).behavior_scenarios]
-            except (OSError, ValueError, KeyError, TypeError) as error:
-                report['behavior_scenarios'] = None
-                report['behavior_scenarios_error'] = sanitize(f'{type(error).__name__}: {error_message(error)}')[:1500]
-                self.event(s, 'run.warning', {'source': 'report_behavior_scenarios',
-                    'test_spec_ref': s.test_spec_ref, 'error': report['behavior_scenarios_error']})
-        try:
-            report.update(collect_issues(s, self.store.trace(s.run_id, s.scope_id), lambda reference: self.get(s, reference)))
-        except (OSError, ValueError, KeyError, TypeError) as error:
-            report['issues'] = []
-            report['issues_error'] = sanitize(error_message(error))[:300]
-            report['summary'] = '问题明细不可用：关联证据损坏或无法读取，不能确认问题数量。'
-            report['coverage'] = '问题明细覆盖不可用；请核对损坏证据和运行警告。'
-            report['tested_urls'] = []
-            self.event(s, 'run.warning', {'source': 'report_issues',
-                'error': report['issues_error']})
-        images, image_errors = collect_report_images(report, self.artifacts, s.scope_id, s.run_id)
-        report.update(images=images, image_errors=image_errors)
-        ref = self.put(s, report, name='修复报告数据')
-        page = report_page(report, artifacts=self.artifacts, scope_id=s.scope_id, run_id=s.run_id)
-        if report.get('issues_error'):
-            page = page.replace('<p>未形成有证据的问题记录。</p>',
-                '<p>问题明细不可用：' + html.escape(report['issues_error']) + '</p>')
-        if report['behavior_scenarios_error']:
-            page += '<h2>业务场景覆盖不可用</h2><p>' + html.escape(report['behavior_scenarios_error']) + '</p>'
-        if patch_available:
-            page += '<h2>候选补丁差异</h2><pre>'+html.escape(diff_text)+'</pre>'
-        html_ref = self.put(s, page+'</html>', 'html', name='修复报告')
-        if s.reproduced or s.initial_check_result_refs:
-            try:
-                self.warn_retrieval_degraded(s)
-                self.retriever.candidate(s, json.dumps(report, ensure_ascii=False), 'success_recipe' if s.outcome == Outcome.FIX_VERIFIED else 'failure_recipe')
-            except Exception as error:
-                self.event(s, 'run.warning', {'source': 'report_memory',
-                                            'error': sanitize(error_message(error))[:300]})
-        s = self.changed(s, report_ref=ref, run_status=status, pending_action=None)
-        self.event(s, 'run.finished', {
-            'report_ref': ref,
-            'html_ref': html_ref,
-            'outcome': s.outcome,
-            'status': s.run_status,
-            'error': s.error,
-            'error_details': s.error_details,
-            'cancelled': s.run_status == RunStatus.CANCELLED,
-        })
-        events = self.store.trace(s.run_id, s.scope_id)
-        self.put(s, events, name='完整事件数据')
-        self.put(s, '\n\n'.join(json.dumps(readable(event), ensure_ascii=False, indent=2) for event in events),
-                 'txt', name='中文事件日志')
-        if s.harness_job_id and s.outcome != Outcome.FIX_VERIFIED:
-            job = self.harness.job(s)
-            if job.status == 'RUNNING':
-                self.harness.store.block_job(job.job_id, 'INCREMENT_NOT_VERIFIED',
-                    scope_id=s.scope_id, expected_revision=job.revision)
-                self.harness.project(s)
-        return self.output(s, 'harness_accept' if s.harness_job_id
-                           and s.outcome == Outcome.FIX_VERIFIED else 'end')
+        from tracefix.runtime.run_finalization import finalize_run
+
+        return await finalize_run(self, s)
+
+    async def close_increment(self, s, _):
+        from tracefix.runtime.run_finalization import finalize_run
+
+        if not s.harness_job_id:
+            raise RuntimeError('增量接纳需要 SDK Job')
+        self.harness._check(self, s)
+        current = self.store.load(s.run_id, s.scope_id)
+        if current.run_status in {RunStatus.COMPLETED, RunStatus.FAILED, RunStatus.CANCELLED,
+                                  RunStatus.ABNORMAL, RunStatus.SUPERSEDED}:
+            target = 'harness_finalize'
+            if current.outcome == Outcome.FIX_VERIFIED and current.local_branch and current.report_ref:
+                target = 'harness_accept'
+            return self.output(current, target)
+        return await finalize_run(self, s, accept_increment=True)
+
+    async def harness_finalize(self, s, _):
+        if self.harness is None:
+            raise RuntimeError('SDK Job 缺少持久化 Harness 执行入口')
+        return await self.harness.finalize(self, s)
 
     async def run(self, state=None, resume=None):
         close_services = True
@@ -3470,56 +3063,6 @@ class Engine:
             self._harness_writer_ids.add(run_id)
 
     async def _run_graph(self, state=None, resume=None):
-        run_id = state.run_id if state else self.current_run
-        self.current_run = run_id
-        initial = state or self.store.load(run_id, self.context.active_scope)
-        if initial.harness_job_id and state is None:
-            raise RuntimeError('SDK Job 必须通过权威停止回执 claim 后再恢复')
-        thread_id = initial.harness_job_id or run_id
-        config = {'configurable': {'thread_id': thread_id}, 'recursion_limit': 1500}
-        with ExitStack() as writers:
-            writers.enter_context(self.store.writer(run_id))
-            if initial.harness_job_id:
-                writers.enter_context(self.store.writer('harness:' + initial.harness_job_id))
-                self._harness_writer_stack = writers
-                self._harness_writer_ids = {run_id}
-            if state:
-                self.store.save(state)
-                if state.continuation_count:
-                    self.event(state, 'run.continued', {
-                        'continuation_count': state.continuation_count,
-                        'marker': state.continuation_markers[-1] if state.continuation_markers else None,
-                        'abnormal_termination': state.abnormal_termination,
-                    })
-                else:
-                    self.event(state, 'run.started', {'manifest_ref': state.repo_snapshot_ref})
-                invocation = self.output(state, self.route(state) if resume == 'harness' else 'prepare')
-            else:
-                invocation = Command(resume=resume)
-            try:
-                return await self.graph.ainvoke(invocation, config)
-            except GraphInterrupt:
-                raise
-            except Exception as e:
-                scope_id = state.scope_id if state else self.context.active_scope
-                current = self.store.load(self.current_run, scope_id)
-                if current.harness_job_id:
-                    raise
-                if current.execution_mode != 'batch' and not isinstance(e, GraphRecursionError):
-                    raise
-                if current.run_status in {RunStatus.COMPLETED, RunStatus.CANCELLED, RunStatus.ABNORMAL,
-                                          RunStatus.FAILED, RunStatus.SUPERSEDED}:
-                    raise
-                if isinstance(e, GraphRecursionError):
-                    current = self.changed(current, phase=Phase.FINALIZE,
-                        outcome=Outcome.LOOP_DETECTED, run_status=RunStatus.RUNNING,
-                        abnormal_termination=True, pending_action=None,
-                        error='图执行次数达到上限，检测到流程未能收敛',
-                        error_details={'terminal_reason': 'graph_recursion_limit'})
-                else:
-                    current = self.finish_error(current, e)
-                self.event(current, 'run.error', {'error': current.error,
-                    'error_details': current.error_details})
-                return await self.finalize(current, 'finalize')
-            finally:
-                self._harness_writer_stack = None
+        from tracefix.runtime.workflow_runner import run_workflow
+
+        return await run_workflow(self, state, resume)

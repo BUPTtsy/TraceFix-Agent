@@ -8,6 +8,7 @@ import pytest
 
 from tracefix.execution import agent_runner
 from tracefix.execution.agent_runner import AgentExecutionRunner, _mount, worker_capabilities
+from tracefix.execution.ownership import owner_token
 from tracefix.execution.platforms import container_user
 from tracefix.runtime.contracts import digest
 
@@ -61,6 +62,7 @@ def test_build_command_without_toolchain_is_unchanged(tmp_path):
     expected = ['docker', 'run', '--name', 'tf-sdk-exec-1', '--network', 'tf-egress',
         '--label', 'tracefix.execution=exec-1',
         '--label', 'tracefix.workspace=' + digest(str(workspace.source.resolve())),
+        '--label', 'tracefix.owner=' + owner_token(),
         '--read-only', '--cap-drop=ALL', '--security-opt=no-new-privileges',
         '--user', container_user(), '--pids-limit', '256', '--workdir', '/workspace',
         '--tmpfs', '/tmp:rw,nosuid,nodev,size=256m,mode=1777',
