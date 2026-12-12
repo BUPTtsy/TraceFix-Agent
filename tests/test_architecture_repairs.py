@@ -8,6 +8,7 @@ from tracefix.knowledge.memory import MemoryLibrary
 from tracefix.runtime.continuation import continuation_state, derive_run
 from tracefix.runtime.contracts import Contract, Phase, RunStatus, digest
 from tracefix.runtime.smoke import make_engine
+from tracefix.storage.artifacts import Artifacts, redact, sanitize
 from tracefix.tools.core import ToolPipeline, ToolRegistry, ToolSpec
 
 
@@ -53,6 +54,88 @@ def test_index_redacts_content_before_storage_hash_and_search(tmp_path, structur
     assert secret not in row['content'] and secret not in row['search_text']
     assert '[REDACTED]' in row['content']
     assert row['content_hash'] == digest(row['content'])
+
+
+@pytest.mark.parametrize('source, expected', [
+    (r'out: {"token": "a, b\"c} d", "api_key":"k","ok":1}',
+     'out: {"token": "[REDACTED]", "api_key":"[REDACTED]","ok":1}'),
+    (r"{'password': 'a\'b, c', 'note': 'ok'}", "{'password': '[REDACTED]', 'note': 'ok'}"),
+    ('password="a b,c" token=xyz "secret":abc', 'password="[REDACTED]" token=[REDACTED] "secret":[REDACTED]'),
+    ('Authorization: Bearer abc', 'Authorization: Bearer [REDACTED]'),
+    ('{"Authorization":"Bearer abc xyz"}', '{"Authorization":"[REDACTED]"}'),
+])
+def test_redact_text(tmp_path, source, expected):
+    assert sanitize(source) == expected
+    artifacts = Artifacts(tmp_path)
+    reference = artifacts.put('scope', 'run', source, 'txt')
+    assert artifacts.read('scope', 'run', reference).decode() == expected
+
+
+@pytest.mark.parametrize('key', [
+    'githubToken', 'accessToken', 'clientSecret', 'GITHUB_TOKEN', 'x_api_token', 'npm_auth_token',
+    'X-Auth-Token', 'X-Api-Key', 'db.password', 'DB_PASSWD', 'privateKey', 'secret_key', 'bearer',
+    'credential', 'userCredentials', 'Proxy-Authorization', 'set-cookie',
+])
+def test_redact_keys(key):
+    assert redact({key: {'nested': 'sensitive'}}) == {key: '[REDACTED]'}
+    assert sanitize(f'"{key}": "a b"') == f'"{key}": "[REDACTED]"'
+
+
+def test_redact_keep():
+    keys = ('owner_token', 'tokens', 'total_tokens', 'input_tokens', 'output_tokens', 'prompt_tokens',
+            'completion_tokens', 'max_tokens', 'max_output_tokens', 'tokens_before', 'tokens_after',
+            'request_tokens', 'latest_user_message_tokens', 'user_message_tokens')
+    values = dict.fromkeys(keys, 123)
+    values['owner_token'] = 'lease-id'
+    assert redact(values) == values
+    text = ' '.join(f'{key}={value}' for key, value in values.items())
+    assert sanitize(text) == text
+
+
+def test_redact_headers():
+    headers = [['Authorization', 'Bearer x'], ('X-Api-Key', 'k'), {'name': 'Cookie', 'value': 'a=b'},
+               {'key': 'githubToken', 'value': ['x'], 'id': 1}, ['Accept', 'text/plain'],
+               {'name': 'other', 'value': {'password': 'x'}}]
+    assert redact({'headers': headers}) == {'headers': [
+        ['Authorization', '[REDACTED]'], ['X-Api-Key', '[REDACTED]'], {'name': 'Cookie', 'value': '[REDACTED]'},
+        {'key': 'githubToken', 'value': '[REDACTED]', 'id': 1}, ['Accept', 'text/plain'],
+        {'name': 'other', 'value': {'password': '[REDACTED]'}}]}
+    assert headers[0][1] == 'Bearer x'
+
+
+def test_redact_sessions(tmp_path):
+    identifiers = {'session_id': 'init', 'sdk_session_id': 'sdk', 'harness_session_id': 'job', 'sessionId': 'run'}
+    payload = {**identifiers, 'nested': [identifiers.copy()]}
+    assert redact(payload) == payload
+    assert sanitize(str(payload)) == str(payload)
+    artifacts = Artifacts(tmp_path)
+    reference = artifacts.put('scope', 'run', payload)
+    assert artifacts.json('scope', 'run', reference) == payload
+
+
+@pytest.mark.parametrize('key, value, expected', [
+    ('public_demo_no_credentials', True, True), ('token', 123, 123), ('password', 0.25, 0.25),
+    ('secret', None, None), ('credentials', {'github': 'env:X'}, '[REDACTED]'),
+    ('token', '123', '[REDACTED]'), ('token', b'abc', '[REDACTED]'), ('cookie', ['abc'], '[REDACTED]'),
+])
+def test_redact_values(key, value, expected):
+    result = redact({key: value})
+    assert result == {key: expected}
+    assert type(result[key]) is type(expected)
+    assert redact([key, value]) == [key, expected]
+    assert redact((key, value)) == [key, expected]
+    for field in ('name', 'key'):
+        assert redact({field: key, 'value': value}) == {field: key, 'value': expected}
+
+
+def test_redact_depth():
+    nested = {'token': 'x'}
+    for _ in range(2000):
+        nested = {'items': [nested]}
+    result = redact(nested)
+    for _ in range(2000):
+        result = result['items'][0]
+    assert result == {'token': '[REDACTED]'}
 
 
 def test_pruning_keeps_failure_facts_and_diagnostic_channels(tmp_path):

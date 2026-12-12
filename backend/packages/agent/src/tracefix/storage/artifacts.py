@@ -11,37 +11,83 @@ from pathlib import Path
 from tracefix.runtime.contracts import digest
 
 ANSI = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-?]*[ -/]*[@-~]")
-SECRET = re.compile(r"(?i)(authorization\s*[:=]\s*(?:bearer\s+)?|(?:api[_-]?key|password|token|secret)\s*[:=]\s*)[^\s,\"'}]+")
+SECRET = re.compile(r'''(?P<key>"[^"\\\r\n]+"|'[^'\\\r\n]+'|(?<![\w.-])[\w.-]+)\s*[:=]\s*''')
+SECRET_VALUE = re.compile(r'''"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,"'}]+''')
+BEARER = re.compile(r'(?i)bearer\s+')
 KEY_TOKEN = re.compile(r'\bsk-[A-Za-z0-9_-]{20,}\b')
+REDACTED = '[REDACTED]'
+SECRET_KEYS = ('token', 'secret', 'secretkey', 'password', 'passwd', 'apikey', 'privatekey',
+               'credential', 'credentials', 'authorization', 'bearer', 'cookie')
+
+# owner_token 用于租约校验，token 计数用于预算与压缩统计，必须保留原值。
+PLAINTEXT_KEYS = frozenset(key.replace('_', '') for key in (
+    'owner_token', 'tokens', 'total_tokens', 'input_tokens', 'output_tokens', 'prompt_tokens',
+    'completion_tokens', 'max_tokens', 'max_output_tokens', 'tokens_before', 'tokens_after',
+    'request_tokens', 'latest_user_message_tokens', 'user_message_tokens'))
+
+
+def secret_key(key) -> bool:
+    normalized = re.sub(r'[\W_]+', '', str(key).lower())
+    return normalized not in PLAINTEXT_KEYS and normalized.endswith(SECRET_KEYS)
 
 
 def sanitize(text: str) -> str:
     text = ANSI.sub("", text)
     text = "".join(c for c in text if c in "\n\t" or ord(c) >= 32 and ord(c) != 127)
-    return KEY_TOKEN.sub('[REDACTED]', SECRET.sub(r"\1[REDACTED]", text))
+    parts = []
+    cursor = offset = 0
+    while field := SECRET.search(text, offset):
+        offset = field.end()
+        key = field['key']
+        if not secret_key(key):
+            continue
+        if key.strip('"\'').lower().endswith('authorization') and (bearer := BEARER.match(text, offset)):
+            offset = bearer.end()
+        value = SECRET_VALUE.match(text, offset)
+        if value is None:
+            continue
+        quote = text[offset] if text[offset] in '"\'' else ''
+        parts.extend((text[cursor:offset], quote, REDACTED, quote))
+        cursor = offset = value.end()
+    parts.append(text[cursor:])
+    return KEY_TOKEN.sub(REDACTED, ''.join(parts))
 
 
-# 敏感字段名单：按键名精确匹配（大小写与 -/_ 不敏感），不做子串匹配，
-# 以免误伤 tokens/total_tokens 等计数字段和 owner_token 等运行时租约标识。
-SECRET_KEYS = frozenset({
-    'api_key', 'apikey', 'x_api_key', 'api_token', 'password', 'passwd', 'authorization',
-    'proxy_authorization', 'bearer', 'secret', 'secret_key', 'client_secret', 'private_key',
-    'token', 'access_token', 'refresh_token', 'id_token', 'auth_token', 'session_token', 'x_auth_token',
-    'credentials', 'cookie', 'set_cookie'})
-
-
-def secret_key(key) -> bool:
-    return str(key).lower().replace('-', '_') in SECRET_KEYS
+def _redact_sensitive(value):
+    return value if value is None or isinstance(value, (bool, int, float)) else REDACTED
 
 
 def redact(value):
-    if isinstance(value, dict):
-        return {k: '[REDACTED]' if secret_key(k) else redact(v) for k, v in value.items()}
-    if isinstance(value, (list,tuple)):
-        return [redact(v) for v in value]
-    if isinstance(value, str):
-        return sanitize(value)
-    return value
+    result = [None]
+    stack = [(value, result, 0)]
+    copies = {}
+    while stack:
+        current, parent, slot = stack.pop()
+        if not isinstance(current, (dict, list, tuple)):
+            parent[slot] = sanitize(current) if isinstance(current, str) else current
+            continue
+        if id(current) in copies:
+            parent[slot] = copies[id(current)]
+            continue
+        if isinstance(current, dict):
+            output = current.copy()
+            sensitive = any(isinstance(name, str) and secret_key(name)
+                            for name in (current.get('name'), current.get('key')))
+            for key, item in current.items():
+                if secret_key(key) or (key == 'value' and sensitive):
+                    output[key] = _redact_sensitive(item)
+                else:
+                    stack.append((item, output, key))
+        else:
+            output = list(current)
+            sensitive = len(current) == 2 and isinstance(current[0], str) and secret_key(current[0])
+            for index, item in enumerate(current):
+                if index == 1 and sensitive:
+                    output[index] = _redact_sensitive(item)
+                else:
+                    stack.append((item, output, index))
+        parent[slot] = copies[id(current)] = output
+    return result[0]
 
 
 # 事件 payload 中单个字符串的上限：完整错误/输出已另存为证据（error_ref 等）或保存在 RunState，
