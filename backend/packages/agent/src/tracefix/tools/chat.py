@@ -98,7 +98,7 @@ def build_chat_tools(scopes, ctx, artifacts, session_id, *, emit=None):
 
         definition = build_tool(name, description, input_model, handler,
             side_effect='read', parallel_safe=True, phases=frozenset({phase}),
-            output_limit_tokens=4000, category='chat')
+            output_limit_tokens=4000, category='chat', rereadable=True)
         registry.register(definition.spec)
         handlers[name] = definition.handler
 

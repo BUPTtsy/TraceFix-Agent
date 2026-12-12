@@ -42,8 +42,10 @@ class CommandInput(BaseModel):
     command: str
 
 
-READ = ToolSpec('Read', '读取文件', PathInput, phases=PHASES, side_effect='read', parallel_safe=True)
-GREP = ToolSpec('Grep', '搜索源码', PatternInput, phases=PHASES, side_effect='read', parallel_safe=True)
+READ = ToolSpec('Read', '读取文件', PathInput, phases=PHASES, side_effect='read', parallel_safe=True,
+                rereadable=True)
+GREP = ToolSpec('Grep', '搜索源码', PatternInput, phases=PHASES, side_effect='read', parallel_safe=True,
+                rereadable=True)
 BASH = ToolSpec('Bash', '执行命令', CommandInput, phases=PHASES, side_effect='write',
                 idempotency_key=digest)
 TOOLS = [READ, GREP, BASH]
@@ -360,3 +362,58 @@ async def test_externalized_bash_failure_stays_in_failure_section_with_assertion
     assert FAILED_ASSERTION in failures and 'teardown 39' in failures
     assert '"exit_code":1' in failures and 'result.txt' in failures
     assert '## 已执行的副作用' not in text
+
+
+def test_real_user_messages_are_kept_verbatim_and_context_updates_are_folded():
+    from tracefix.model.compaction import summarize_history
+    from tracefix.model.prompts import serialize_context_update
+    constraint = '约束：不要修改 package.json，只改 src 目录'
+    update = serialize_context_update({'observation': {'id': 'second-observation'}}, [])
+    messages = [*one_round('read-1', 'Read', {'file_path': '/workspace/a.ts'}, json.dumps({'content': 'a'})),
+                {'role': 'user', 'content': constraint},
+                {'role': 'user', 'content': update},
+                *one_round('read-2', 'Read', {'file_path': '/workspace/b.ts'}, json.dumps({'content': 'b'}))]
+    text, _ = summarize_history(messages, ToolRegistry(TOOLS), 'DIAGNOSE', {})
+    assert constraint in text
+    assert 'second-observation' not in text
+    assert '早期上下文更新与运行时提示 1 条' in text
+
+
+def interrupted_history(context):
+    history = [{'role': 'system', 'content': 'ORIGINAL-SYSTEM-OF-INTERRUPTED-REQUEST'},
+               {'role': 'user', 'content': serialize_request(Output, context)}]
+    for call_id, name, arguments, _ in SCRIPT:
+        history.extend(one_round(call_id, name, arguments,
+                                 json.dumps(tool_result(name, arguments, content_size=60), ensure_ascii=False)))
+    return history
+
+
+async def resume(monkeypatch, context, history, window):
+    requests = transport(monkeypatch, [response(calls=[call('read-9', 'Read', {'file_path': '/workspace/z.ts'})]),
+                                       response()])
+    manifests = []
+    assembler = ContextAssembler(context_window=window, output_tokens=1, overhead_tokens=0,
+                                 counter=TokenCounter(lambda text: len(text)))
+    await Gateway(key='ci').generate(Output, context, tools=TOOLS,
+        tool_executor=lambda name, arguments, call_id: tool_result(name, arguments, content_size=60),
+        context_assembler=assembler, messages=copy.deepcopy(history), preserve_resumed_request=True,
+        on_context=lambda manifest, compacted: manifests.append(manifest),
+        on_compaction=lambda record: {'history_ref': 'h.json', 'summary_ref': 's.txt'})
+    return requests, manifests, assembler.available
+
+
+async def test_resumed_request_is_resent_verbatim_and_compaction_waits_for_next_request(
+        monkeypatch, keep_two_rounds):
+    context = {'phase': 'DIAGNOSE', 'goal': '刷新后勾选状态丢失'}
+    history = interrupted_history(context)
+    _, calibration, _ = await resume(monkeypatch, context, history, 10 ** 7)
+    window = int(calibration[0]['request_tokens'] / 0.85)
+    requests, manifests, available = await resume(monkeypatch, context, history, window)
+    assert manifests[0]['request_tokens'] >= 0.75 * available
+    assert 'history_compaction' not in manifests[0]
+    first = requests[0]['messages']
+    assert first[0] == history[0] and first[1] == history[1]
+    assert tool_call_ids(first) == tool_call_ids(history)
+    assert '<history_compaction>' not in json.dumps(first, ensure_ascii=False)
+    assert 'history_compaction' in manifests[1]
+    assert '<history_compaction>' in json.dumps(requests[1]['messages'], ensure_ascii=False)

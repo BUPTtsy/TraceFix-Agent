@@ -304,61 +304,83 @@ def prepare_workset(context):
     return context, manifest, query, binding
 
 
-def _page_text(lines, start, last, max_chars):
-    """按整行装入字符上限，返回（正文, 最后装入行号, 是否被字符上限截断）。
+def _page_text(lines, start, last, max_chars, char_offset=0):
+    """从 (start 行, char_offset 字符) 起装入字符上限，返回（正文, 最后触及行号, 续读字符游标）。
 
-    首行本身超长时截取前缀并视为已读，保证 next_offset 总能前进。
+    起始行剩余部分超长时只取 max_chars 个字符，续读游标指向该行下一个字符；
+    否则按整行装入，续读游标为 None。
     """
     if start > last:
-        return '', last, False
-    selected, used = [], 0
-    for line in lines[start - 1:last]:
-        cost = len(line) + (1 if selected else 0)
-        if used + cost > max_chars:
+        return '', last, None
+    first = lines[start - 1][char_offset:]
+    if len(first) > max_chars:
+        return first[:max_chars], start, char_offset + max_chars
+    selected, used = [first], len(first)
+    for line in lines[start:last]:
+        if used + len(line) + 1 > max_chars:
             break
         selected.append(line)
-        used += cost
-    if not selected:
-        return lines[start - 1][:max_chars], start, True
-    end = start + len(selected) - 1
-    return '\n'.join(selected), end, end < last
+        used += len(line) + 1
+    return '\n'.join(selected), start + len(selected) - 1, None
 
 
-def expand_reference(artifacts, scope_id, run_id, ref, *, start=1, end=None, channel='snapshot',
-                     expected_hash=None, binding=None, max_lines=200, max_chars=16000):
-    raw = artifacts.read(scope_id, run_id, ref)
-    value = json.loads(raw) if ref.endswith('.json') else raw.decode('utf-8')
-    original = value
-    if isinstance(value, dict):
-        if (value.get('learnable') is False or value.get('final_scoring_only') is True
-                or value.get('source') in {'held_out', 'oracle', 'final_scoring_only'}):
-            raise PermissionError('最终评价原件不可进入开发工作集')
-        reason = applicability(value, binding or {})
-        if reason:
-            raise ValueError(reason)
-        value = value.get(channel)
-        if value is None:
-            raise ValueError('原件没有请求的通道')
-    if expected_hash and expected_hash not in {digest(original), digest(value)}:
-        raise ValueError('原件版本已变化')
-    # 结构化值美化成多行，单行 JSON 也能按行分页。
-    text = value if isinstance(value, str) else json.dumps(
-        value, ensure_ascii=False, sort_keys=True, indent=2, default=str)
-    lines = text.splitlines()
+def _expandable_value(original, channel, binding):
+    """结构化原件先做公开性与版本适用性校验，再取请求的通道。"""
+    if not isinstance(original, dict):
+        return original
+    if (original.get('learnable') is False or original.get('final_scoring_only') is True
+            or original.get('source') in {'held_out', 'oracle', 'final_scoring_only'}):
+        raise PermissionError('最终评价原件不可进入开发工作集')
+    reason = applicability(original, binding or {})
+    if reason:
+        raise ValueError(f'{reason}：原件绑定的版本与当前 Run 不一致，已失效；'
+                         '请重新执行原工具或重新观测获取最新结果')
+    value = original.get(channel)
+    if value is None:
+        raise ValueError('原件没有请求的通道')
+    return value
+
+
+def _page_range(lines, start, end, max_lines, max_chars, char_offset):
+    """校验分页参数并返回范围末行；越界时给出总行数，便于模型修正 offset。"""
     if type(max_lines) is not int or max_lines < 1 or max_lines > 200:
         raise ValueError('展开上限必须在1到200行内')
     if type(max_chars) is not int or max_chars < 1 or max_chars > 16000:
         raise ValueError('展开字符上限必须在1到16000之间')
     if type(start) is not int or start < 1 or end is not None and (type(end) is not int or end < start):
         raise ValueError('展开行范围无效')
-    range_end = min(len(lines), end or len(lines))
-    selected, last, truncated = _page_text(lines, start, min(range_end, start + max_lines - 1), max_chars)
-    remaining = max(0, range_end - last)
+    if start > max(len(lines), 1):
+        raise ValueError(f'展开起始行 {start} 超过末尾：原件共 {len(lines)} 行')
+    line_length = len(lines[start - 1]) if lines else 0
+    if type(char_offset) is not int or char_offset < 0 or char_offset and char_offset >= line_length:
+        raise ValueError(f'字符游标 {char_offset} 无效：第 {start} 行共 {line_length} 个字符')
+    return min(len(lines), end or len(lines))
+
+
+def expand_reference(artifacts, scope_id, run_id, ref, *, start=1, end=None, channel='snapshot',
+                     expected_hash=None, binding=None, max_lines=200, max_chars=16000, char_offset=0):
+    """按行（长行按字符游标）分页展开 artifact；content_hash 为所展开内容的 digest，可原样回传校验。"""
+    raw = artifacts.read(scope_id, run_id, ref)
+    original = json.loads(raw) if ref.endswith('.json') else raw.decode('utf-8')
+    value = _expandable_value(original, channel, binding)
+    content_hash = digest(value)
+    if expected_hash and expected_hash not in {digest(original), content_hash}:
+        raise ValueError('原件版本已变化')
+    # 结构化值美化成多行，单行 JSON 也能按行分页。
+    text = value if isinstance(value, str) else json.dumps(
+        value, ensure_ascii=False, sort_keys=True, indent=2, default=str)
+    lines = text.splitlines()
+    range_end = _page_range(lines, start, end, max_lines, max_chars, char_offset)
+    page_last = min(range_end, start + max_lines - 1)
+    selected, last, next_char = _page_text(lines, start, page_last, max_chars, char_offset)
+    remaining = max(0, range_end - last) + (1 if next_char is not None else 0)
+    next_offset = None if not remaining else last if next_char is not None else last + 1
     return {'ref': ref, 'scope_id': scope_id, 'run_id': run_id, 'channel': channel,
-            'content_hash': digest(raw), 'span': {'start': start, 'end': last},
-            'text': selected, 'coverage': 'range_truncated' if truncated else 'range',
-            'character_span': {'start': 0, 'end': len(selected)},
+            'content_hash': content_hash, 'span': {'start': start, 'end': last},
+            'text': selected, 'coverage': 'range_truncated' if next_char is not None or last < page_last
+            else 'range', 'character_span': {'start': char_offset, 'end': char_offset + len(selected)},
             'upstream_truncated': bool(isinstance(original, dict) and (
                 original.get('truncated') or original.get('provider_truncated')
                 or original.get('collector_truncated'))),
-            'remaining': remaining, 'next_offset': last + 1 if remaining else None}
+            'remaining': remaining, 'next_offset': next_offset,
+            'next_char_offset': None if next_offset is None else next_char or 0}

@@ -73,5 +73,5 @@ def register_code_analysis_tool(engine, state, context, bind):
          'context、callers、callees、impact 使用 config.query 指定任务或符号，关系查询范围为完整授权源码；'
          '保留 syntax、elements、a11y_name、event_binding、regex 检查；paths 使用工作区绝对路径，省略时按 path_globs 选择。'
          '结果含实际位置、源码哈希和证据引用；status=error 时应结合页面截图、语义观察和 Read/Grep 回退检测，不能视为通过。',
-         CodeAnalyze, code_analyze, phases=set(Phase), output_limit_tokens=6000,
+         CodeAnalyze, code_analyze, phases=set(Phase), output_limit_tokens=6000, rereadable=True,
          search_hint='AST DOM frontend React Vue JavaScript TypeScript HTML accessibility event handler')

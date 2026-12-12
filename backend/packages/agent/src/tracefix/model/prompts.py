@@ -26,6 +26,7 @@ STABLE_FIELDS = ('skills', 'policy', 'project_instructions', 'detection_rules', 
                  'goal', 'url', 'test_spec', 'scope', 'phase', 'workspace_root', 'allowed_files',
                  'rule_snapshot_hash', 'user_guidance', 'review_guidance')
 VOLATILE_FIELDS = ('observation', 'recent_steps', 'recent_action_results', 'working_memory', 'job_memory')
+CONTEXT_UPDATE_KEY = 'context_update'
 CONTEXT_UPDATE_NOTE = ('运行时上下文已更新：changed 中的字段覆盖首条上下文中的同名字段，'
                        'removed 中的字段已失效，未列出的字段保持不变。')
 
@@ -52,7 +53,18 @@ def serialize_context_update(changed, removed):
     """同一请求循环内上下文的增量，作为追加消息发送，不改写首条上下文。"""
     update = {'note': CONTEXT_UPDATE_NOTE, 'changed': _ordered_fields(canonical_context(changed)),
               'removed': sorted(removed)}
-    return json.dumps({'context_update': update}, ensure_ascii=False)
+    return json.dumps({CONTEXT_UPDATE_KEY: update}, ensure_ascii=False)
+
+
+def is_context_update(content) -> bool:
+    """运行时追加的上下文更新消息（非用户输入）；历史压缩时可折叠。"""
+    if not isinstance(content, str) or not content.lstrip().startswith('{'):
+        return False
+    try:
+        message = json.loads(content)
+    except ValueError:
+        return False
+    return isinstance(message, dict) and set(message) == {CONTEXT_UPDATE_KEY}
 
 
 def system_instructions(schema, context, *, agent_instructions=None):

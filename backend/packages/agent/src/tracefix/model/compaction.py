@@ -9,6 +9,7 @@ import json
 import os
 from dataclasses import dataclass, field
 
+from tracefix.model.prompts import is_context_update
 from tracefix.tools.result_files import FAILURE_TEXT, failed_result
 
 COMPACTION_THRESHOLD_ENV = 'TRACEFIX_COMPACTION_THRESHOLD'
@@ -27,6 +28,9 @@ OTHER_BUDGET_CHARS = 6000
 ARGUMENT_CHARS = 300
 NOTE_CHARS = 600
 NOTE_LIMIT = 6
+# 动态查询（检索、任务、记忆等）结果重读可能不同，摘要中保留有限摘录。
+SNAPSHOT_CHARS = 600
+IMAGE_PLACEHOLDER = '[图片]'
 STATUS_FIELDS = ('executed', 'passed', 'exit_code', 'status', 'action_status', 'files_changed',
                  'observation_ref', 'artifact_ref')
 SUMMARY_PREAMBLE = ('早期工具调用历史已按确定性规则压缩：原始消息已移出上下文，压缩前完整历史已存档。'
@@ -141,7 +145,9 @@ class ToolCallRecord:
 class HistoryDigest:
     failures: list = field(default_factory=list)
     effects: list = field(default_factory=list)
+    snapshots: list = field(default_factory=list)
     reads: list = field(default_factory=list)
+    user_messages: list = field(default_factory=list)
     notes: list = field(default_factory=list)
     superseded_observations: int = 0
     dropped_calls: int = 0
@@ -215,6 +221,20 @@ def _effect_entry(record: ToolCallRecord) -> str:
             f' → {_compact(status or "已完成", ARGUMENT_CHARS)}')
 
 
+def _snapshot_entry(record: ToolCallRecord) -> str:
+    reference = record.reference()
+    return (f'- {record.name} {_compact(record.arguments, ARGUMENT_CHARS)} → '
+            f'{_compact(record.payload, SNAPSHOT_CHARS)}' + (f' ref={reference}' if reference else ''))
+
+
+def _user_text(content) -> str:
+    """用户消息原文；多模态内容保留全部文本片段，图片以占位符标出。"""
+    if not isinstance(content, list):
+        return content if isinstance(content, str) else json.dumps(content, ensure_ascii=False, default=str)
+    return '\n'.join(part.get('text', '') if part.get('type') == 'text' else IMAGE_PLACEHOLDER
+                     for part in content if isinstance(part, dict))
+
+
 def _classify(digest: HistoryDigest, record: ToolCallRecord):
     digest.removed_call_ids.append(record.call_id)
     if record.failed:
@@ -223,6 +243,8 @@ def _classify(digest: HistoryDigest, record: ToolCallRecord):
         digest.dropped_calls += 1
     elif record.spec.rereadable:
         digest.reads.append(_read_entry(record))
+    elif record.spec.side_effect in {'none', 'read'}:
+        digest.snapshots.append(_snapshot_entry(record))
     else:
         digest.effects.append(_effect_entry(record))
         payload = record.payload if isinstance(record.payload, dict) else {}
@@ -247,6 +269,8 @@ def _collect(messages, registry, phase, result_refs) -> HistoryDigest:
             reference = (result_refs.get(call_id) or {}).get('result_ref')
             _classify(digest, ToolCallRecord(call_id, name, function.get('arguments', ''), spec,
                                              _receipt(message.get('content')), reference))
+        elif role == 'user' and not is_context_update(message.get('content')):
+            digest.user_messages.append('- ' + _user_text(message.get('content')))
         else:
             digest.dropped_messages += 1
     return digest
@@ -280,9 +304,13 @@ def render_summary(digest: HistoryDigest) -> str:
     failure_lines, _ = _section('失败与未决结果（优先保留原文）', digest.failures,
                                 FAILURE_BUDGET_CHARS, newest_first=True)
     lines.extend(failure_lines)
+    if digest.user_messages:
+        # 用户在工具轮次之间给出的指令仍然有效，原文保留且不受摘要预算裁剪。
+        lines.extend(['## 用户消息（原文保留，仍然有效）', *digest.user_messages])
     remaining = OTHER_BUDGET_CHARS
     notes = digest.notes[-NOTE_LIMIT:]
     for title, entries in (('已执行的副作用及结果', digest.effects),
+                           ('动态查询结果摘录（重新查询结果可能不同）', digest.snapshots),
                            ('模型此前的结论与假设', notes),
                            ('已读取的内容（结果已从历史删除）', digest.reads)):
         section_lines, used = _section(title, entries, remaining)

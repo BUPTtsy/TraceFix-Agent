@@ -108,6 +108,9 @@ class ToolSpec:
     aliases: tuple[str, ...] = ()
     search_hint: str = ''
     enabled: bool = True
+    # 显式声明：结果确定、可按当前工作区或冻结快照原样重读（Read/Grep/Glob/code.analyze/context.expand）。
+    # 历史压缩只对可重读工具删除结果并提示重读；动态查询（检索、任务、记忆）保持默认 False。
+    rereadable: bool = False
 
     def __post_init__(self):
         # 保留旧版第三个位置参数作为并行标记的调用兼容性。
@@ -177,6 +180,10 @@ class ToolSpec:
             raise ValueError('工具搜索提示无效')
         if type(self.enabled) is not bool:
             raise ValueError('工具启用标记必须为布尔值')
+        if type(self.rereadable) is not bool:
+            raise ValueError('工具可重读标记必须为布尔值')
+        if self.rereadable and (self.side_effect not in {'none', 'read'} or self.submission):
+            raise ValueError('只有无副作用的读取工具可以声明为可重读')
 
     @property
     def parameters(self):
@@ -199,11 +206,6 @@ class ToolSpec:
     @property
     def parallel(self):
         return self.parallel_safe
-
-    @property
-    def rereadable(self):
-        """无副作用的检索/读取工具：结果可随时重新获取，历史压缩时只保留读取记录。"""
-        return self.side_effect in {'none', 'read'} and not self.submission
 
     @property
     def wire_name(self):

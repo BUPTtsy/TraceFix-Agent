@@ -31,6 +31,7 @@ from tracefix.runtime.guidance import (GuidanceLedger, GuidanceRejected, active_
                                       retarget_state)
 from tracefix.tools.handlers import build_runtime_tools
 from tracefix.tools.browser import bound_browser_result, execute_browser_tool
+from tracefix.tools.result_files import versioned_result_file
 from tracefix.tools.evidence import attach_source_evidence_tools
 from tracefix.runtime.skills import SkillStore
 from tracefix.runtime.finding_acceptance import (FrozenFindingAcceptance, _binding, _judge_report,
@@ -882,7 +883,8 @@ class Engine:
     def tool_result_stores(self, s):
         """工具完整回执与超限结果文件都写入 Run 数据目录，不写入目标仓库工作区。"""
         return {'store_artifact': lambda value: self.put(s, value, name='工具完整结果'),
-                'store_result_file': lambda text: self.put(s, text, 'txt', name='工具结果文件')}
+                'store_result_file': lambda text: self.put(s, versioned_result_file(text, s),
+                                                           name='工具结果文件')}
 
     def read_observation_channel(self, s, observation_ref, channel, *, start_line=1, end_line=None):
         """按 observation 引用展开未经模型裁剪的页面通道；行范围是 1-based 且闭区间。"""

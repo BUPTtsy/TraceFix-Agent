@@ -463,7 +463,8 @@ def register_local_tools(engine, state, context, bind):
                     result=details, error={**details, 'message': str(error), 'executed': False})
             except (ValueError, FileNotFoundError) as error:
                 raise ToolRejected(str(error)) from error
-        bind(name, description, model, handler, phases=set(Phase), side_effect='read', parallel_safe=True)
+        bind(name, description, model, handler, phases=set(Phase), side_effect='read', parallel_safe=True,
+             rereadable=True)
     if tools.worker and tools.worker_allowed_tools is not None and not ({'Bash', 'shell', 'shell.readonly'} & tools.worker_allowed_tools):
         return
     if tools.worker and tools.worker_shell_mode == 'disabled':

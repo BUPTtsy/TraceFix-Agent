@@ -119,7 +119,9 @@ class RequestArrangement:
         if self.timeline.established:
             payload['messages'] = self.timeline.render(tail)
         compaction = None
-        if pending_error or self._tokens(payload) >= self.compaction.threshold * self.assembler.available:
+        # 恢复中断请求的首次发送必须与审计记录一致：不压缩、不重建前缀；之后的请求按常规规则压缩。
+        if not preserve and (pending_error or
+                             self._tokens(payload) >= self.compaction.threshold * self.assembler.available):
             compaction = await self._compact(payload, head, tail)
         if pending_error and compaction is None:
             raise pending_error

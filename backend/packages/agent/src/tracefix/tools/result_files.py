@@ -16,6 +16,12 @@ from tracefix.storage.artifacts import redact, sanitize
 
 # 分页读取通道：已有的 context.expand 工具，按 Run 作用域读取 artifact。
 RESULT_READER_TOOL = 'context.expand'
+# 带版本绑定的结果文件记录：正文放在 text 通道，context.expand 读取时按现有 applicability 规则校验版本。
+RESULT_FILE_KIND = 'tool_result_file'
+RESULT_TEXT_CHANNEL = 'text'
+RESULT_BINDING_FIELDS = ('scope_id', 'source_manifest', 'patch_hash', 'environment_digest', 'test_spec_hash')
+# applicability 把空值视为"未绑定"；写入时空版本记为显式基线标记，补丁等从无到有也会判为失效。
+UNSET_VERSION = 'unset'
 # 每页行数与字符上限：保证一页展开结果不超过 context.expand 自身的结果上限，避免再次落盘。
 RESULT_PAGE_LINES = 100
 RESULT_PAGE_MAX_CHARS = 4000
@@ -31,7 +37,8 @@ FAILURE_LINE_LIMIT = 5
 PREVIEW_FALLBACKS = ((PREVIEW_HEAD_LINES, PREVIEW_TAIL_LINES, FAILURE_LINE_LIMIT),
                      (0, PREVIEW_TAIL_LINES, FAILURE_LINE_LIMIT), (0, 3, 3), (0, 1, 1), (0, 0, 1))
 PAGING_GUIDE = ('按行分页读取：offset 为起始行号（从 1 开始），limit 为本页行数（不超过 {limit}）；'
-                '返回的 next_offset 是下一页起点，remaining 为 0 表示已读完。')
+                '下一页传入返回的 next_offset 与 next_char_offset（作为 char_offset，超长行续读用），'
+                'remaining 为 0 表示已读完。')
 NO_READER_GUIDE = '当前阶段没有可用的分页读取工具；完整结果已存档，可按 ref 在审计记录中查看。'
 # 失败识别规则：文本中的断言/异常行，以及结构化结果中的失败或未决状态。历史压缩共用同一规则。
 FAILURE_TEXT = re.compile(r'error|exception|fail|traceback|assert|错误|失败|异常|断言', re.I)
@@ -122,6 +129,12 @@ def _preview(lines: list[str], head_lines: int, tail_lines: int) -> dict:
             'omitted_lines': len(lines) - head_count - tail_count}
 
 
+def versioned_result_file(text: str, state) -> dict:
+    """结果文件连同写入时的 Run 版本一起存档；补丁、源码或环境变化后读取会被拒绝。"""
+    binding = {field: getattr(state, field, None) or UNSET_VERSION for field in RESULT_BINDING_FIELDS}
+    return {'kind': RESULT_FILE_KIND, 'binding': binding, RESULT_TEXT_CHANNEL: text}
+
+
 @dataclass(frozen=True)
 class ResultFile:
     """已写入的结果文件；按不同预览规模生成索引。"""
@@ -138,7 +151,7 @@ class ResultFile:
         read_with = None
         if self.reader_wire_name:
             read_with = {'tool': self.reader_wire_name, 'arguments': {
-                'ref': self.ref, 'offset': 1, 'limit': RESULT_PAGE_LINES, 'max_chars': RESULT_PAGE_MAX_CHARS}}
+                'ref': self.ref, 'channel': RESULT_TEXT_CHANNEL, 'offset': 1, 'limit': RESULT_PAGE_LINES, 'max_chars': RESULT_PAGE_MAX_CHARS}}
         index = {'ref': self.ref, 'tool': self.tool_name, 'bytes': len(self.text.encode('utf-8')),
                  'lines': len(lines), 'content_hash': digest(self.text), 'status': dict(self.status)}
         if self.failed:

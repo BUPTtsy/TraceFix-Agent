@@ -37,6 +37,8 @@ class ReferenceExpand(Contract):
     # 结果文件分页：offset 为 1 起始行号，limit 为本页行数；提供时分别覆盖 start 与 max_lines。
     offset: int | None = Field(default=None, ge=1)
     limit: int | None = Field(default=None, ge=1, le=200)
+    # 超长行续读：起始行内的字符偏移（从 0 开始），取上一页返回的 next_char_offset。
+    char_offset: int = Field(default=0, ge=0)
 
 
 class StrictTestSpec(TestSpec):
@@ -95,7 +97,8 @@ def build_runtime_tools(engine, state, schema, context=None, validate_output=Non
 
     def bind(name, description, input_model, handler, *, phases, side_effect='read',
              parallel_safe=True, submission=False, output_limit_tokens=4000, timeout_s=45,
-             output_model=None, aliases=(), search_hint='', enabled=True, idempotency_key=None):
+             output_model=None, aliases=(), search_hint='', enabled=True, idempotency_key=None,
+             rereadable=False):
         if schema is CheckJudgement and name not in {'Read', 'Grep', 'Glob', 'code.analyze',
                                                       'rules.get', 'rules.applicable', 'context.expand'}:
             return
@@ -108,7 +111,7 @@ def build_runtime_tools(engine, state, schema, context=None, validate_output=Non
             idempotency_key=(idempotency_key or digest) if side_effect in {'write', 'external'} else None,
             submission=submission, submission_schema=schema if submission else None,
             category=name.split('.')[0], output_model=output_model, aliases=aliases,
-            search_hint=search_hint, enabled=enabled)
+            search_hint=search_hint, enabled=enabled, rereadable=rereadable)
         registry.register(definition.spec)
         handlers[name] = definition.handler
 
@@ -288,13 +291,14 @@ def build_runtime_tools(engine, state, schema, context=None, validate_output=Non
                     'page_generation': getattr(state, 'page_generation', None),
                     'environment_digest': state.environment_digest,
                     'test_spec_hash': state.test_spec_hash,
-                }, max_lines=arguments.limit or arguments.max_lines, max_chars=arguments.max_chars)
+                }, max_lines=arguments.limit or arguments.max_lines, max_chars=arguments.max_chars,
+                char_offset=arguments.char_offset)
         except (OSError, ValueError, PermissionError) as error:
             raise ToolRejected(str(error)) from error
 
     bind('context.expand', '在当前 Run 作用域内按 artifact 引用展开被省略的证据通道或行范围；'
          '超长工具结果文件用 offset/limit 按行分页读取。',
-         ReferenceExpand, expand_reference, phases=set(Phase), output_limit_tokens=5000)
+         ReferenceExpand, expand_reference, phases=set(Phase), output_limit_tokens=5000, rereadable=True)
 
     from tracefix.tools.discovery import register_discovery_tools
 

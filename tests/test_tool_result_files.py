@@ -73,7 +73,7 @@ async def test_oversized_json_result_is_written_as_multiline_file_with_index():
     assert index['lines'] == len(text.splitlines())
     assert index['content_hash'] == digest(text)
     assert index['read_with'] == {'tool': 'ContextExpand', 'arguments': {
-        'ref': index['ref'], 'offset': 1, 'limit': RESULT_PAGE_LINES, 'max_chars': index['read_with']['arguments']['max_chars']}}
+        'ref': index['ref'], 'channel': 'text', 'offset': 1, 'limit': RESULT_PAGE_LINES, 'max_chars': index['read_with']['arguments']['max_chars']}}
     assert 'offset' in index['paging'] and 'limit' in index['paging']
     assert pipeline.count_tokens(result.to_content()) <= 300
     assert '"summary"' not in result.to_content()
@@ -283,3 +283,89 @@ async def test_successful_oversized_result_has_no_failure_marker():
     index = (await pipeline.execute('code.read', {'value': 'x'}, 'ok-command')).result['result_file']
     assert index['status'] == {'passed': True, 'exit_code': 0}
     assert 'failed' not in index and 'failure_lines' not in index
+
+
+def read_all_pages(artifacts, ref, *, max_chars):
+    pages, cursor = [], {'start': 1, 'char_offset': 0}
+    while cursor is not None:
+        page = expand_reference(artifacts, 'scope', 'run', ref, max_lines=100, max_chars=max_chars, **cursor)
+        pages.append(page)
+        cursor = None if page['next_offset'] is None else {
+            'start': page['next_offset'], 'char_offset': page['next_char_offset']}
+        assert len(pages) < 100, '分页必须前进'
+    return pages
+
+
+def test_long_line_is_continued_by_char_cursor_until_the_end(tmp_path):
+    artifacts = Artifacts(tmp_path / 'artifacts')
+    long_line = ''.join(f'{index:04d}' for index in range(250))
+    text = '\n'.join(['head', long_line, 'tail'])
+    ref = artifacts.put('scope', 'run', text, 'txt', label='工具结果文件')
+    pages = read_all_pages(artifacts, ref, max_chars=100)
+    assert all(len(page['text']) <= 100 for page in pages)
+    assert all(page['remaining'] > 0 for page in pages[:-1]) and pages[-1]['remaining'] == 0
+    second = pages[1]
+    assert second['span'] == {'start': 2, 'end': 2} and second['next_offset'] == 2
+    assert second['next_char_offset'] == 100 and second['text'] == long_line[:100]
+    rebuilt = pages[0]['text'] + '\n' + ''.join(page['text'] for page in pages[1:-1]) + '\n' + pages[-1]['text']
+    assert rebuilt == text
+
+
+@pytest.mark.parametrize('kind', ['txt', 'json'])
+def test_returned_hash_is_accepted_when_passed_back(tmp_path, kind):
+    artifacts = Artifacts(tmp_path / 'artifacts')
+    value = '\n'.join(f'line {index}' for index in range(10)) if kind == 'txt' else {'snapshot': 'a\nb\nc\nd'}
+    ref = artifacts.put('scope', 'run', value, kind, label='工具结果文件')
+    first = expand_reference(artifacts, 'scope', 'run', ref, max_lines=2)
+    again = expand_reference(artifacts, 'scope', 'run', ref, start=first['next_offset'],
+                             max_lines=2, expected_hash=first['content_hash'])
+    assert again['content_hash'] == first['content_hash']
+
+
+@pytest.mark.parametrize('start', [0, -1])
+def test_non_positive_offset_is_rejected(tmp_path, start):
+    artifacts = Artifacts(tmp_path / 'artifacts')
+    ref = artifacts.put('scope', 'run', 'a\nb', 'txt', label='工具结果文件')
+    with pytest.raises(ValueError, match='展开行范围无效'):
+        expand_reference(artifacts, 'scope', 'run', ref, start=start)
+
+
+def test_offset_past_end_reports_total_lines(tmp_path):
+    artifacts = Artifacts(tmp_path / 'artifacts')
+    ref = artifacts.put('scope', 'run', 'a\nb\nc', 'txt', label='工具结果文件')
+    with pytest.raises(ValueError, match='共 3 行'):
+        expand_reference(artifacts, 'scope', 'run', ref, start=4)
+    with pytest.raises(ValueError, match='字符游标'):
+        expand_reference(artifacts, 'scope', 'run', ref, start=3, char_offset=5)
+
+
+def test_last_page_ends_exactly_at_final_line(tmp_path):
+    artifacts = Artifacts(tmp_path / 'artifacts')
+    ref = artifacts.put('scope', 'run', 'a\nb\nc', 'txt', label='工具结果文件')
+    last = expand_reference(artifacts, 'scope', 'run', ref, start=3, max_lines=100)
+    assert last['text'] == 'c' and last['span'] == {'start': 3, 'end': 3}
+    assert last['remaining'] == 0 and last['next_offset'] is None and last['next_char_offset'] is None
+
+
+async def test_result_file_index_hash_is_accepted_by_runtime_reader(engine_with_large_file):
+    engine, state = engine_with_large_file
+    pipeline = build_runtime_tools(engine, state, PatchProposal).pipeline(**engine.tool_result_stores(state))
+    path = str(engine.workspace.root / 'src' / 'big.ts')
+    index = (await pipeline.execute('Read', {'file_path': path}, 'big-read')).result['result_file']
+    page = await pipeline.execute('context.expand', {**index['read_with']['arguments'],
+                                                     'expected_hash': index['content_hash']}, 'hashed-page')
+    assert page.is_error is False and page.result['content_hash'] == index['content_hash']
+
+
+@pytest.mark.parametrize('patch_at_write', [None, 'patch-at-write'])
+async def test_result_file_is_bound_to_run_version(engine_with_large_file, patch_at_write):
+    engine, state = engine_with_large_file
+    state.patch_hash = patch_at_write
+    pipeline = build_runtime_tools(engine, state, PatchProposal).pipeline(**engine.tool_result_stores(state))
+    path = str(engine.workspace.root / 'src' / 'big.ts')
+    index = (await pipeline.execute('Read', {'file_path': path}, 'big-read')).result['result_file']
+    state.patch_hash = 'patch-after-result-was-written'
+    stale = await build_runtime_tools(engine, state, PatchProposal).pipeline(
+        **engine.tool_result_stores(state)).execute('context.expand', index['read_with']['arguments'], 'stale')
+    assert stale.is_error is True
+    assert 'patch_hash' in stale.error['message'] and '重新执行' in stale.error['message']
