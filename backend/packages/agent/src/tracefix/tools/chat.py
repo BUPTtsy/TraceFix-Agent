@@ -112,5 +112,9 @@ def build_chat_tools(scopes, ctx, artifacts, session_id, *, emit=None):
     def store_result(result):
         return artifacts.put(ctx.active_scope, session_id, result, label='Chat工具完整结果')
 
+    def store_result_file(text):
+        return artifacts.put(ctx.active_scope, session_id, text, 'txt', label='Chat工具结果文件')
+
     return ToolPipeline(registry, handlers, phase, emit=emit, store_artifact=store_result,
+                        store_result_file=store_result_file,
                         scope_check=lambda: scopes.assert_current(ctx))

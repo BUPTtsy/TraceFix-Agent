@@ -30,7 +30,7 @@ from tracefix.runtime.contracts import (BudgetExceeded, BrowserAction, CheckJudg
 from tracefix.runtime.guidance import (GuidanceLedger, GuidanceRejected, active_guidance,
                                       retarget_state)
 from tracefix.tools.handlers import build_runtime_tools
-from tracefix.tools.browser import execute_browser_tool
+from tracefix.tools.browser import bound_browser_result, execute_browser_tool
 from tracefix.tools.evidence import attach_source_evidence_tools
 from tracefix.runtime.skills import SkillStore
 from tracefix.runtime.finding_acceptance import (FrozenFindingAcceptance, _binding, _judge_report,
@@ -866,6 +866,11 @@ class Engine:
     def get(self, s, ref):
         return self.artifacts.json(s.scope_id, s.run_id, ref)
 
+    def tool_result_stores(self, s):
+        """工具完整回执与超限结果文件都写入 Run 数据目录，不写入目标仓库工作区。"""
+        return {'store_artifact': lambda value: self.put(s, value, name='工具完整结果'),
+                'store_result_file': lambda text: self.put(s, text, 'txt', name='工具结果文件')}
+
     def read_observation_channel(self, s, observation_ref, channel, *, start_line=1, end_line=None):
         """按 observation 引用展开未经模型裁剪的页面通道；行范围是 1-based 且闭区间。"""
         observation = self.get(s, observation_ref)
@@ -1661,7 +1666,8 @@ class Engine:
             async def execute_tool(name, arguments, call_id):
                 nonlocal ctx
                 result, ctx = await execute_browser_tool(self, s, ctx, name, arguments, call_id, logical_call)
-                return result
+                return await bound_browser_result(result, tool_name=name, call_id=call_id,
+                    reader_wire_name=tool_pipeline.result_reader_wire_name(), **self.tool_result_stores(s))
             validation['tool_executor'] = execute_tool
             validation['on_tool_result'] = tool_result
         runtime_tools = build_runtime_tools(self, s, schema, ctx, validate_output=validate_output)
@@ -1672,8 +1678,8 @@ class Engine:
         tool_pipeline = runtime_tools.pipeline(
             operation=tool_operation,
             emit=lambda kind, payload: self.event(s, kind, payload),
-            store_artifact=lambda value: self.put(s, value, name='工具完整结果'),
-            scope_check=lambda: self.scopes.assert_current(self.context))
+            scope_check=lambda: self.scopes.assert_current(self.context),
+            **self.tool_result_stores(s))
         def context_record(manifest, compacted):
             # 每次实际组装落盘 manifest，记录模型可见区块的 hash、token 和裁剪项。
             # 事件仅引用清单及计数，避免把大段上下文重复塞入运行日志。

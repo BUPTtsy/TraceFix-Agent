@@ -304,6 +304,26 @@ def prepare_workset(context):
     return context, manifest, query, binding
 
 
+def _page_text(lines, start, last, max_chars):
+    """按整行装入字符上限，返回（正文, 最后装入行号, 是否被字符上限截断）。
+
+    首行本身超长时截取前缀并视为已读，保证 next_offset 总能前进。
+    """
+    if start > last:
+        return '', last, False
+    selected, used = [], 0
+    for line in lines[start - 1:last]:
+        cost = len(line) + (1 if selected else 0)
+        if used + cost > max_chars:
+            break
+        selected.append(line)
+        used += cost
+    if not selected:
+        return lines[start - 1][:max_chars], start, True
+    end = start + len(selected) - 1
+    return '\n'.join(selected), end, end < last
+
+
 def expand_reference(artifacts, scope_id, run_id, ref, *, start=1, end=None, channel='snapshot',
                      expected_hash=None, binding=None, max_lines=200, max_chars=16000):
     raw = artifacts.read(scope_id, run_id, ref)
@@ -321,7 +341,9 @@ def expand_reference(artifacts, scope_id, run_id, ref, *, start=1, end=None, cha
             raise ValueError('原件没有请求的通道')
     if expected_hash and expected_hash not in {digest(original), digest(value)}:
         raise ValueError('原件版本已变化')
-    text = value if isinstance(value, str) else _json(value)
+    # 结构化值美化成多行，单行 JSON 也能按行分页。
+    text = value if isinstance(value, str) else json.dumps(
+        value, ensure_ascii=False, sort_keys=True, indent=2, default=str)
     lines = text.splitlines()
     if type(max_lines) is not int or max_lines < 1 or max_lines > 200:
         raise ValueError('展开上限必须在1到200行内')
@@ -329,14 +351,14 @@ def expand_reference(artifacts, scope_id, run_id, ref, *, start=1, end=None, cha
         raise ValueError('展开字符上限必须在1到16000之间')
     if type(start) is not int or start < 1 or end is not None and (type(end) is not int or end < start):
         raise ValueError('展开行范围无效')
-    last = min(len(lines), start + max_lines - 1, end or len(lines))
-    selected = '\n'.join(lines[start - 1:last])
-    truncated = len(selected) > max_chars
+    range_end = min(len(lines), end or len(lines))
+    selected, last, truncated = _page_text(lines, start, min(range_end, start + max_lines - 1), max_chars)
+    remaining = max(0, range_end - last)
     return {'ref': ref, 'scope_id': scope_id, 'run_id': run_id, 'channel': channel,
             'content_hash': digest(raw), 'span': {'start': start, 'end': last},
-            'text': selected[:max_chars], 'coverage': 'range_truncated' if truncated else 'range',
-            'character_span': {'start': 0, 'end': min(len(selected), max_chars)},
+            'text': selected, 'coverage': 'range_truncated' if truncated else 'range',
+            'character_span': {'start': 0, 'end': len(selected)},
             'upstream_truncated': bool(isinstance(original, dict) and (
                 original.get('truncated') or original.get('provider_truncated')
                 or original.get('collector_truncated'))),
-            'remaining': max(0, (end or len(lines)) - last)}
+            'remaining': remaining, 'next_offset': last + 1 if remaining else None}

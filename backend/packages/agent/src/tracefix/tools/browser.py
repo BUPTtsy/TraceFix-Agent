@@ -2,13 +2,22 @@
 from __future__ import annotations
 
 import copy
+import inspect
+import json
 
 import jsonschema
 
 from tracefix.model.contracts import ModelOutputError
 from tracefix.runtime.contracts import BrowserAction, Decision, digest
 from tracefix.storage.artifacts import sanitize
-from tracefix.tools.core import model_tool_name
+from tracefix.tools.core import estimate_tokens, model_tool_name
+from tracefix.tools.result_files import externalize_result
+
+# 浏览器结果与普通工具使用相同的默认结果上限。
+BROWSER_RESULT_LIMIT_TOKENS = 4000
+# 适配器据此判断失败、业务反例和未执行拒绝，落盘时必须保留在上下文中。
+BROWSER_STATUS_FIELDS = ('isError', 'executed', 'error', 'business_outcome', 'observation_ref',
+                         'action_status', 'rejection')
 
 
 def native_browser_tools(schema):
@@ -118,3 +127,28 @@ async def execute_browser_tool(engine, state, context, name, arguments, call_id,
                 'check': business_failure.check, 'assertions': business_failure.assertions},
             'observation_ref': reference, 'observation': observation}, context
     return {'executed': True, 'observation_ref': reference, 'observation': observation}, context
+
+
+def _content(value):
+    return json.dumps(value, ensure_ascii=False, default=str)
+
+
+async def bound_browser_result(result, *, tool_name, call_id, store_artifact, store_result_file,
+                               reader_wire_name, count_tokens=estimate_tokens,
+                               limit_tokens=BROWSER_RESULT_LIMIT_TOKENS):
+    """浏览器结果绕过 ToolPipeline，超限时同样写成结果文件，上下文保留状态字段与索引。"""
+    if count_tokens(_content(result)) <= limit_tokens:
+        return result
+    status = {key: result[key] for key in BROWSER_STATUS_FIELDS if key in result}
+    artifact_ref = store_artifact(result)
+    artifact_ref = await artifact_ref if inspect.isawaitable(artifact_ref) else artifact_ref
+    detail = {key: value for key, value in result.items() if key not in BROWSER_STATUS_FIELDS}
+
+    def fits(index):
+        candidate = {**status, 'artifact_ref': artifact_ref, 'truncated': True, 'result_file': index}
+        return count_tokens(_content(candidate)) <= limit_tokens
+
+    index = await externalize_result(detail, tool_name=tool_name, call_id=call_id,
+                                     store_result_file=store_result_file,
+                                     reader_wire_name=reader_wire_name, fits=fits)
+    return {**status, 'artifact_ref': artifact_ref, 'truncated': True, 'result_file': index}

@@ -34,6 +34,9 @@ class ReferenceExpand(Contract):
     expected_hash: str | None = Field(default=None, min_length=1)
     max_lines: int = Field(default=200, ge=1, le=200)
     max_chars: int = Field(default=16000, ge=1, le=16000)
+    # 结果文件分页：offset 为 1 起始行号，limit 为本页行数；提供时分别覆盖 start 与 max_lines。
+    offset: int | None = Field(default=None, ge=1)
+    limit: int | None = Field(default=None, ge=1, le=200)
 
 
 class StrictTestSpec(TestSpec):
@@ -278,18 +281,19 @@ def build_runtime_tools(engine, state, schema, context=None, validate_output=Non
 
         try:
             return expand(engine.artifacts, state.scope_id, state.run_id, arguments.ref,
-                start=arguments.start, end=arguments.end, channel=arguments.channel,
+                start=arguments.offset or arguments.start, end=arguments.end, channel=arguments.channel,
                 expected_hash=arguments.expected_hash, binding={
                     'scope_id': state.scope_id, 'source_manifest': state.source_manifest,
                     'patch_hash': state.patch_hash,
                     'page_generation': getattr(state, 'page_generation', None),
                     'environment_digest': state.environment_digest,
                     'test_spec_hash': state.test_spec_hash,
-                }, max_lines=arguments.max_lines, max_chars=arguments.max_chars)
+                }, max_lines=arguments.limit or arguments.max_lines, max_chars=arguments.max_chars)
         except (OSError, ValueError, PermissionError) as error:
             raise ToolRejected(str(error)) from error
 
-    bind('context.expand', '在当前 Run 作用域内按 artifact 引用展开被省略的证据通道或行范围。',
+    bind('context.expand', '在当前 Run 作用域内按 artifact 引用展开被省略的证据通道或行范围；'
+         '超长工具结果文件用 offset/limit 按行分页读取。',
          ReferenceExpand, expand_reference, phases=set(Phase), output_limit_tokens=5000)
 
     from tracefix.tools.discovery import register_discovery_tools

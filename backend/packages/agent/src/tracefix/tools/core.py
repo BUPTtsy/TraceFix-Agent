@@ -16,6 +16,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from tracefix.runtime.contracts import Contract, Phase, digest
 from tracefix.storage.artifacts import sanitize
+from tracefix.tools.result_files import RESULT_READER_TOOL, externalize_result
 
 INPUT_ERROR_LIMIT = 320
 
@@ -364,11 +365,13 @@ class ToolPipeline:
     def __init__(self, registry, handlers: Mapping[str, Callable], phase, *, operation=None,
                  emit=None, store_artifact=None, count_tokens=None, scope_check=None,
                  approve=None, resource_resolver=None, submission_resolver=None,
-                 feedback_rejections=False):
+                 feedback_rejections=False, store_result_file=None):
         self.registry, self.handlers, self.phase = registry, dict(handlers), Phase(phase)
         # 为真时，确定未执行的工具拒绝回传模型而不是终止本次模型调用。
         self.feedback_rejections = feedback_rejections
         self.operation, self.emit, self.store_artifact = operation, emit, store_artifact
+        # 超限结果的可分页文本文件存储端口，必须写入 Run 数据目录而非目标仓库工作区。
+        self.store_result_file = store_result_file
         self.count_tokens = count_tokens or estimate_tokens
         self.scope_check, self.approve = scope_check, approve
         self.resource_resolver = resource_resolver
@@ -397,24 +400,31 @@ class ToolPipeline:
                           error={'type': type(error).__name__, 'message': sanitize(str(error)),
                                  'executed': False})
 
+    def result_reader_wire_name(self):
+        """当前阶段可用的结果文件分页读取工具模型名；不可用时索引不提供读取示例。"""
+        if not self.registry.contains(RESULT_READER_TOOL, self.phase):
+            return None
+        return self.registry.get(RESULT_READER_TOOL, self.phase).wire_name
+
     async def _shape(self, call, result):
-        serialized = result.to_content()
-        if self.count_tokens(serialized) <= call.spec.output_limit_tokens:
+        limit = call.spec.output_limit_tokens
+        if self.count_tokens(result.to_content()) <= limit:
             return result
         if not self.store_artifact:
             raise RuntimeError('超限工具结果必须配置完整 artifact 存储')
-        # 先保存完整回执，再裁剪模型可见正文；审计和后续读取仍可定位原始结果。
+        if not self.store_result_file:
+            raise RuntimeError('超限工具结果必须配置结果文件存储：' + call.name)
+        # 先保存完整回执供审计，再把结果写成可分页文件，模型可见正文只保留索引。
         result.artifact_ref = await _resolve(self.store_artifact(result.model_dump(mode='json', by_alias=True)))
-        text = json.dumps(result.result, ensure_ascii=False, default=str)
-        low, high = 0, len(text)
-        while low < high:
-            middle = (low + high + 1) // 2
-            candidate = result.model_copy(update={'result': {'summary': text[:middle]}, 'truncated': True})
-            if self.count_tokens(candidate.to_content()) <= call.spec.output_limit_tokens:
-                low = middle
-            else:
-                high = middle - 1
-        result.result, result.truncated = {'summary': text[:low]}, True
+
+        def fits(index):
+            candidate = result.model_copy(update={'result': {'result_file': index}, 'truncated': True})
+            return self.count_tokens(candidate.to_content()) <= limit
+
+        index = await externalize_result(result.result, tool_name=call.name, call_id=call.call_id,
+            store_result_file=self.store_result_file,
+            reader_wire_name=self.result_reader_wire_name(), fits=fits)
+        result.result, result.truncated = {'result_file': index}, True
         return result
 
     async def _execute(self, call):
