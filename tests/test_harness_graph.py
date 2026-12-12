@@ -305,6 +305,19 @@ async def test_final_verifier_failure_keeps_two_accepted_increments(tmp_path):
 
 async def test_failed_candidate_receipts_reach_new_invocation_in_same_session(tmp_path):
     engine, state, harness, executor = await create_harness_engine(tmp_path, fail_validation_once=True)
+    original_start = executor.start
+
+    async def revise_on_feedback(request, emit):
+        # 相同 patch_hash 会被回放为已失败候选：首个候选带注释，带反馈的重试提交干净修复（二者内容不同）。
+        result = await original_start(request, emit)
+        payload = json.loads(request.prompt)
+        if (request.role == 'coder' and not payload.get('feedback')
+                and payload['task']['harness_task_id'] == 'increment-one'):
+            source = request.workspace / 'src/value.ts'
+            source.write_text(source.read_text(encoding='utf-8') + '// 首个候选\n', encoding='utf-8')
+        return result
+
+    executor.start = revise_on_feedback
     output = await engine.run(state)
     assert harness.job(state).status == 'COMPLETED', output['data'].get('error')
     coders = [request for request in executor.requests if request.role == 'coder']
@@ -315,12 +328,18 @@ async def test_failed_candidate_receipts_reach_new_invocation_in_same_session(tm
     assert retry.sdk_session_id == 'sdk-' + first.session_id
     feedback = json.loads(retry.prompt)['feedback']
     assert feedback['execution_id'] == first.execution_id
-    assert any(command['exit_code'] == 7 for command in feedback['verification']['commands'])
-    assert any(observation.get('exit_code') == 7 and '宿主实际单测失败' in observation.get('output', '')
-               for observation in feedback['observations'])
+    record = engine.artifacts.json(state.scope_id, first_run_id(harness, state, first),
+                                   feedback['verification_ref'])
+    assert any(command['exit_code'] == 7 for command in record['commands'])
+    unit = next(check for check in feedback['failure']['failed_checks'] if check['kind'] == 'unit')
+    assert unit['actual'] == '退出码 7' and '宿主实际单测失败' in unit['message']
     sessions = harness.store.list_sessions(state.harness_job_id, scope_id=state.scope_id)
     first_session = next(session for session in sessions if session.session_id == first.session_id)
     assert first_session.invocation_no == 2
+
+
+def first_run_id(harness, state, request):
+    return harness.store.get_session(request.session_id, scope_id=state.scope_id).run_id
 
 
 @pytest.mark.parametrize('failure', ['handoff', 'accept_transaction', 'host_state'])
