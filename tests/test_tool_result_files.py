@@ -245,6 +245,41 @@ async def test_result_file_and_preview_redact_secrets_like_audit_archive():
     assert result.result['result_file']['content_hash'] == digest(text)
 
 
+TOKEN_STYLE_KEYS = ('token', 'Token', 'id_token', 'auth_token', 'session_token', 'bearer', 'private_key',
+                    'client_secret', 'api_token', 'x-auth-token', 'X_API_KEY', 'secret_key', 'credentials')
+
+
+@pytest.mark.parametrize('key', TOKEN_STYLE_KEYS)
+def test_shared_redact_masks_token_style_keys(key):
+    from tracefix.storage.artifacts import redact
+    assert redact({key: SECRET_VALUE, 'nested': [{key: {'value': SECRET_VALUE}}]}) == {
+        key: '[REDACTED]', 'nested': [{key: '[REDACTED]'}]}
+
+
+def test_shared_redact_keeps_token_counts_and_operation_owner_readable():
+    from tracefix.storage.artifacts import redact
+    value = {'tokens': 5, 'total_tokens': 8, 'max_tokens': 3, 'tokens_before': 9,
+             'owner_token': 'operation-owner-1', 'output_limit_tokens': 4000}
+    assert redact(value) == value
+
+
+async def test_token_field_never_reaches_result_file_or_audit_archive(tmp_path):
+    artifacts = Artifacts(tmp_path / 'artifacts')
+    output = '\n'.join(f'step {index} ok' for index in range(300))
+
+    async def handler(arguments, call_id):
+        return {'auth': {'token': SECRET_VALUE, 'id_token': SECRET_VALUE}, 'output': output}
+
+    specs = [spec(output_limit_tokens=300)]
+    pipeline = ToolPipeline(ToolRegistry(specs), {'code.read': handler}, Phase.DIAGNOSE,
+        store_artifact=lambda value: artifacts.put('scope', 'run', value, label='工具完整结果'),
+        store_result_file=lambda text: artifacts.put('scope', 'run', text, 'txt', label='工具结果文件'))
+    result = await pipeline.execute('code.read', {'value': 'x'}, 'token-result')
+    for ref in (result.artifact_ref, result.result['result_file']['ref']):
+        assert SECRET_VALUE not in artifacts.read('scope', 'run', ref).decode('utf-8')
+    assert SECRET_VALUE not in result.to_content()
+
+
 async def test_browser_result_file_redacts_secrets():
     files, store_text = file_store()
     snapshot = '\n'.join(f'- textbox "field {index}"' for index in range(2000)) + f'\ntoken: {SECRET_VALUE}'

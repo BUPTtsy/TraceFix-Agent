@@ -21,11 +21,22 @@ def sanitize(text: str) -> str:
     return KEY_TOKEN.sub('[REDACTED]', SECRET.sub(r"\1[REDACTED]", text))
 
 
+# 敏感字段名单：按键名精确匹配（大小写与 -/_ 不敏感），不做子串匹配，
+# 以免误伤 tokens/total_tokens 等计数字段和 owner_token 等运行时租约标识。
+SECRET_KEYS = frozenset({
+    'api_key', 'apikey', 'x_api_key', 'api_token', 'password', 'passwd', 'authorization',
+    'proxy_authorization', 'bearer', 'secret', 'secret_key', 'client_secret', 'private_key',
+    'token', 'access_token', 'refresh_token', 'id_token', 'auth_token', 'session_token', 'x_auth_token',
+    'credentials', 'cookie', 'set_cookie'})
+
+
+def secret_key(key) -> bool:
+    return str(key).lower().replace('-', '_') in SECRET_KEYS
+
+
 def redact(value):
     if isinstance(value, dict):
-        secret_keys = {'api_key','apikey','password','authorization','proxy-authorization',
-                       'secret','access_token','refresh_token','cookie','set-cookie','x-api-key'}
-        return {k: '[REDACTED]' if str(k).lower() in secret_keys else redact(v) for k,v in value.items()}
+        return {k: '[REDACTED]' if secret_key(k) else redact(v) for k, v in value.items()}
     if isinstance(value, (list,tuple)):
         return [redact(v) for v in value]
     if isinstance(value, str):
