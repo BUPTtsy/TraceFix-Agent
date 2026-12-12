@@ -969,15 +969,7 @@ class HarnessRuntime:
                                                 if item not in carried]
 
     async def code(self, engine, state):
-        from tracefix.execution.candidate_export import SDKWorkspace, export_candidate, materialize_candidate
-
-        self._check(engine, state)
-        self.require_current_initialization(engine, state)
-        if not state.source_aligned or not state.test_spec_ref:
-            raise PermissionError('SDK 编码前必须通过源码与冻结验收准备')
-        engine.require_repair_rule_coverage(state)
-        if not state.reproduced and not state.initial_check_result_refs:
-            raise PermissionError('SDK 编码前必须保留原问题检测/复现证据')
+        self._require_coding_ready(engine, state)
         state = self._apply_strategy_correction(engine, state)
         session = self.session(state)
         item = self.store.get_work_item(session.harness_task_id, scope_id=state.scope_id)
@@ -989,8 +981,30 @@ class HarnessRuntime:
 
         state, execution, result = await self._execute(engine, state, 'coder', build)
         host = self._read(state)
-        info = host['executions'][execution.execution_id]
         self._report_follow_ups(engine, state, host, execution, result)
+        sdk_workspace, proposal = self._export_proposal(engine, state, host, execution, result, item)
+        if not self._reusable_candidate(engine, host, session, execution):
+            await self._swap_in_candidate(engine, state, host, session, execution, sdk_workspace, proposal)
+        patch_ref = engine.put(state, proposal.model_dump(mode='json'), name='SDK实际候选')
+        state = engine.changed(state, phase=Phase.PATCH, patch_ref=patch_ref,
+            patch_base_commit=engine.source['workspace_repository']['head'],
+            harness_stage='candidate', validation_refs=[], validation_index=0,
+            check_result_refs=[], behavior_check_refs=[])
+        return engine.output(state, 'patch')
+
+    def _require_coding_ready(self, engine, state):
+        self._check(engine, state)
+        self.require_current_initialization(engine, state)
+        if not state.source_aligned or not state.test_spec_ref:
+            raise PermissionError('SDK 编码前必须通过源码与冻结验收准备')
+        engine.require_repair_rule_coverage(state)
+        if not state.reproduced and not state.initial_check_result_refs:
+            raise PermissionError('SDK 编码前必须保留原问题检测/复现证据')
+
+    def _export_proposal(self, engine, state, host, execution, result, item):
+        from tracefix.execution.candidate_export import SDKWorkspace, export_candidate
+
+        info = host['executions'][execution.execution_id]
         sdk_workspace = SDKWorkspace.load(Path(info['directory']), engine.workspace)
         # state.rule_refs 是规则快照引用对象；SDK 候选由宿主按实际差异生成，不声明引用了哪些规则。
         proposal = export_candidate_safely(export_candidate, sdk_workspace, engine.workspace,
@@ -998,6 +1012,10 @@ class HarnessRuntime:
             rule_refs=(), forbidden_values=credential_values(self.config))
         if not {edit.path for edit in proposal.edits} <= set(item.writable_files):
             raise PermissionError('SDK 候选越过当前增量文件授权')
+        return sdk_workspace, proposal
+
+    @staticmethod
+    def _reusable_candidate(engine, host, session, execution):
         current = host['candidates'].get(session.session_id)
         # 同一执行重入分两种：崩溃在换入后、状态保存前时稳定工作区仍是干净副本，可直接复用；
         # 若上一轮 PATCH 已把同一候选应用进稳定工作区（如 correct_strategy 退回 DIAGNOSE 后重放冻结结果），
@@ -1005,43 +1023,45 @@ class HarnessRuntime:
         reusable = bool(current) and current['execution_id'] == execution.execution_id
         if reusable and engine.workspace.diff(engine.source['workspace_repository']['head']):
             reusable = False
-        if not reusable:
-            target = engine.workspace.root.with_name('candidate-' + execution.execution_id)
-            fresh = materialize_candidate(sdk_workspace, proposal, target)
-            await engine.browser.close()
-            await engine.runner.close()
-            stable = engine.workspace.root
-            archive = stable.with_name('archived-' + new_id('candidate'))
-            os.replace(stable, archive)
-            try:
-                os.replace(fresh.root, stable)
-            except BaseException:
-                os.replace(archive, stable)
-                raise
-            fresh.root = stable
-            fresh.repository_snapshot = deepcopy(engine.source)
-            await self._rebind(engine, fresh, engine.source)
-            source_hash = state.source_manifest
-            environment = await engine.runner.inspect_images()
-            if environment != state.environment_digest:
-                raise PermissionError('SDK 验证副本运行镜像发生变化')
-            command_mode = engine.spec(state).mode != 'gui'
-            engine.runner.command_only = command_mode
-            health = await (engine.runner.start_commands(source_hash) if command_mode
-                            else engine.runner.start(source_hash))
-            if health.get('passed') is not True:
-                raise RuntimeError('SDK 候选验证环境启动失败')
-            if not command_mode:
-                await engine.browser.open()
-            host['candidates'][session.session_id] = {'execution_id': execution.execution_id,
-                'archive': str(archive), 'workspace': str(stable)}
-            self._write(state, host)
-        patch_ref = engine.put(state, proposal.model_dump(mode='json'), name='SDK实际候选')
-        state = engine.changed(state, phase=Phase.PATCH, patch_ref=patch_ref,
-            patch_base_commit=engine.source['workspace_repository']['head'],
-            harness_stage='candidate', validation_refs=[], validation_index=0,
-            check_result_refs=[], behavior_check_refs=[])
-        return engine.output(state, 'patch')
+        return reusable
+
+    async def _swap_in_candidate(self, engine, state, host, session, execution, sdk_workspace, proposal):
+        from tracefix.execution.candidate_export import materialize_candidate
+
+        target = engine.workspace.root.with_name('candidate-' + execution.execution_id)
+        fresh = materialize_candidate(sdk_workspace, proposal, target)
+        await engine.browser.close()
+        await engine.runner.close()
+        stable = engine.workspace.root
+        archive = stable.with_name('archived-' + new_id('candidate'))
+        os.replace(stable, archive)
+        try:
+            os.replace(fresh.root, stable)
+        except BaseException:
+            os.replace(archive, stable)
+            raise
+        fresh.root = stable
+        fresh.repository_snapshot = deepcopy(engine.source)
+        await self._rebind(engine, fresh, engine.source)
+        await self._restart_candidate_environment(engine, state)
+        host['candidates'][session.session_id] = {'execution_id': execution.execution_id,
+            'archive': str(archive), 'workspace': str(stable)}
+        self._write(state, host)
+
+    @staticmethod
+    async def _restart_candidate_environment(engine, state):
+        source_hash = state.source_manifest
+        environment = await engine.runner.inspect_images()
+        if environment != state.environment_digest:
+            raise PermissionError('SDK 验证副本运行镜像发生变化')
+        command_mode = engine.spec(state).mode != 'gui'
+        engine.runner.command_only = command_mode
+        health = await (engine.runner.start_commands(source_hash) if command_mode
+                        else engine.runner.start(source_hash))
+        if health.get('passed') is not True:
+            raise RuntimeError('SDK 候选验证环境启动失败')
+        if not command_mode:
+            await engine.browser.open()
 
     @staticmethod
     def _feedback_view(engine, state, session):
@@ -1353,14 +1373,25 @@ class HarnessRuntime:
 
     def verification_record(self, engine, state, *, candidate_commit, passed,
                             acceptance_refs, patch_hash=None, target_commit=None, require_commands=True):
-        from tracefix.runtime.harness_contracts import VerificationEvidence
-
         session = self.session(state)
         identity = self._identity(state)
         binding = {'candidate_commit': candidate_commit, 'source_manifest': state.source_manifest,
             'patch_hash': patch_hash or state.patch_hash, 'environment_digest': state.environment_digest,
             'test_spec_hash': state.test_spec_hash,
             'check_plan_hash': state.check_plan_hash or engine.verification_context(state)['plan_hash']}
+        commands = self._verification_commands(engine, state, identity, binding)
+        # 纠偏可能在候选尚未执行任何命令时中止验证；仅这种失败记录允许没有命令回执。
+        if not commands and require_commands:
+            raise PermissionError('验收缺少实际命令退出码')
+        return VerificationRecord(**identity, **binding, input_commit=session.input_commit,
+            acceptance_refs=acceptance_refs, commands=commands, passed=passed,
+            reproduction_refs=list(state.evidence_refs), regression_refs=list(state.validation_refs),
+            target_commit=target_commit)
+
+    @classmethod
+    def _verification_commands(cls, engine, state, identity, binding):
+        from tracefix.runtime.harness_contracts import VerificationEvidence
+
         commands = []
         for ref in state.validation_refs:
             wrapper = engine.get(state, ref)
@@ -1370,22 +1401,9 @@ class HarnessRuntime:
             if aggregate and (type(results) is not list or not results):
                 raise PermissionError('回归验收缺少实际子命令结果')
             for command_result in results:
-                if type(command_result) is not dict:
-                    raise PermissionError('实际命令结果必须是对象')
-                if type(command_result.get('exit_code')) is not int:
-                    if aggregate or 'executed_argv' in command_result:
-                        raise PermissionError('实际命令结果缺少整数退出码')
+                command = cls._executed_command(engine, wrapper, command_result, aggregate)
+                if command is None:
                     continue
-                command = command_result.get('executed_argv')
-                if 'executed_argv' not in command_result and not aggregate:
-                    if wrapper['kind'] not in {'static', 'unit', 'build'}:
-                        if wrapper['kind'] == 'health':
-                            continue
-                        raise PermissionError('验收缺少实际执行命令参数')
-                    command = engine.profile.commands.get(wrapper['kind'])
-                if (type(command) is not list or not command
-                        or any(type(arg) is not str or not arg for arg in command)):
-                    raise PermissionError('实际执行命令参数无效')
                 receipt_refs = [ref, wrapper['artifact_ref']]
                 if aggregate:
                     receipt_refs.append(engine.put(state, command_result, name='实际回归子命令结果'))
@@ -1394,13 +1412,28 @@ class HarnessRuntime:
                 evidence_ref = engine.put(state, evidence.model_dump(mode='json'), name='宿主验收命令回执')
                 commands.append(VerificationCommand(command=command, exit_code=command_result['exit_code'],
                                                    evidence_ref=evidence_ref))
-        # 纠偏可能在候选尚未执行任何命令时中止验证；仅这种失败记录允许没有命令回执。
-        if not commands and require_commands:
-            raise PermissionError('验收缺少实际命令退出码')
-        return VerificationRecord(**identity, **binding, input_commit=session.input_commit,
-            acceptance_refs=acceptance_refs, commands=commands, passed=passed,
-            reproduction_refs=list(state.evidence_refs), regression_refs=list(state.validation_refs),
-            target_commit=target_commit)
+        return commands
+
+    @staticmethod
+    def _executed_command(engine, wrapper, command_result, aggregate):
+        """单条结果对应的实际执行命令；无整数退出码的单项结果与 health 不产生命令回执（返回 None）。"""
+        if type(command_result) is not dict:
+            raise PermissionError('实际命令结果必须是对象')
+        if type(command_result.get('exit_code')) is not int:
+            if aggregate or 'executed_argv' in command_result:
+                raise PermissionError('实际命令结果缺少整数退出码')
+            return None
+        command = command_result.get('executed_argv')
+        if 'executed_argv' not in command_result and not aggregate:
+            if wrapper['kind'] not in {'static', 'unit', 'build'}:
+                if wrapper['kind'] == 'health':
+                    return None
+                raise PermissionError('验收缺少实际执行命令参数')
+            command = engine.profile.commands.get(wrapper['kind'])
+        if (type(command) is not list or not command
+                or any(type(arg) is not str or not arg for arg in command)):
+            raise PermissionError('实际执行命令参数无效')
+        return command
 
     def failed_feedback(self, engine, state):
         from tracefix.runtime.harness_feedback import VERDICT_VERIFIED_FAILED, settle_correction
@@ -1458,12 +1491,7 @@ class HarnessRuntime:
         verification = self.verification_record(engine, state, candidate_commit=candidate_commit,
             passed=True, acceptance_refs=item.acceptance_refs)
         verification_ref = engine.put(state, verification.model_dump(mode='json'), name='增量验收记录')
-        details = self._handoff_details(engine, state, item)
-        handoff = SessionHandoff(**self._identity(state), input_commit=session.input_commit,
-            candidate_commit=candidate_commit, source_manifest=state.source_manifest,
-            patch_hash=state.patch_hash, verification_ref=verification_ref,
-            completed=[item.harness_task_id], environment_digest=state.environment_digest, **details)
-        handoff_ref = engine.put(state, handoff.model_dump(mode='json'), name='增量会话交接')
+        handoff_ref, details = self._put_handoff(engine, state, session, item, candidate_commit, verification_ref)
         host = self._read(state)
         previous = host['lineage'][-1] if host['lineage'] else None
         receipt = RevisionReceipt(**self._identity(state), origin_base_commit=job.origin_base_commit,
@@ -1493,6 +1521,14 @@ class HarnessRuntime:
         engine.event(state, 'harness.increment.accepted', {'candidate_commit': candidate_commit,
             'handoff_ref': handoff_ref, 'revision_ref': receipt_ref, 'follow_ups': details['follow_ups']})
         return engine.output(state, 'harness_claim')
+
+    def _put_handoff(self, engine, state, session, item, candidate_commit, verification_ref):
+        details = self._handoff_details(engine, state, item)
+        handoff = SessionHandoff(**self._identity(state), input_commit=session.input_commit,
+            candidate_commit=candidate_commit, source_manifest=state.source_manifest,
+            patch_hash=state.patch_hash, verification_ref=verification_ref,
+            completed=[item.harness_task_id], environment_digest=state.environment_digest, **details)
+        return engine.put(state, handoff.model_dump(mode='json'), name='增量会话交接'), details
 
     def _handoff_details(self, engine, state, item):
         from tracefix.runtime.harness_feedback import handoff_details
