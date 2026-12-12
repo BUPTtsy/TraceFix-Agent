@@ -366,14 +366,53 @@ async def test_provider_history_is_reused_and_invalid_batch_cannot_execute(monke
     assert 'saved' in requests[1]['messages'][-1]['content']
 
 
-async def test_provider_validates_whole_batch_before_any_write(monkeypatch):
-    transport(monkeypatch, [response(None, calls=[call('RepoWrite'), call('NotRegistered', 'bad')],
-                                    finish='tool_calls')])
+def tool_receipts(request):
+    return {message['tool_call_id']: json.loads(message['content'])
+            for message in request['messages'] if message['role'] == 'tool'}
+
+
+@pytest.mark.parametrize('invalid_first', [False, True])
+async def test_batch_with_invalid_call_executes_only_the_validated_write(monkeypatch, invalid_first):
+    # 合法调用逐个通过 schema、权限与幂等校验后才执行；非法调用只得到未执行回执，不触达执行器。
+    calls = [call('RepoWrite'), call('NotRegistered', 'bad')]
+    requests = transport(monkeypatch, [response(None, calls=calls[::-1] if invalid_first else calls,
+                                                finish='tool_calls'), response()])
     spec = tool_spec('repo.write', side_effect='write', idempotency_key=lambda value: str(value.index))
-    with pytest.raises(ModelOutputError) as raised:
-        await Gateway(key='fake', stream=False).generate(Output, {}, tools=[spec],
-            tool_executor=lambda *args: pytest.fail('invalid batch cannot execute'))
-    assert raised.value.category == 'tool_protocol'
+    executed = []
+
+    def execute(name, arguments, call_id):
+        executed.append((name, arguments, call_id))
+        return {'saved': True}
+
+    result = await Gateway(key='fake', stream=False).generate(Output, {}, tools=[spec], tool_executor=execute)
+    assert result.value.answer == 42 and len(requests) == 2
+    assert executed == [('repo.write', {'index': 1}, 'provider-call-9')]
+    receipts = tool_receipts(requests[1])
+    assert receipts['bad']['is_error'] is True and receipts['bad']['executed'] is False
+    assert receipts['provider-call-9'].get('is_error', False) is False
+
+
+async def test_submission_mixed_with_write_executes_no_call(monkeypatch):
+    requests = transport(monkeypatch, [response(None, finish='tool_calls', calls=[
+        call('RepoWrite', 'write'), call('SubmitAnswer', 'submit', {'answer': 42})]),
+        response(None, finish='tool_calls', calls=[call('SubmitAnswer', 'retry', {'answer': 42})])])
+    write = tool_spec('repo.write', side_effect='write', idempotency_key=lambda value: str(value.index))
+    submit = ToolSpec('submit.answer', 'Submit answer', Output, side_effect='write',
+        idempotency_key=lambda value: str(value.answer), submission=True, submission_schema=Output)
+    executed = []
+
+    def execute(name, arguments, call_id):
+        executed.append(call_id)
+        return {'saved': True}
+
+    result = await Gateway(key='fake', stream=False).generate(Output, {}, tools=[write, submit],
+                                                              tool_executor=execute)
+    assert result.value.answer == 42 and len(requests) == 2
+    assert executed == ['retry']
+    receipts = tool_receipts(requests[1])
+    assert set(receipts) == {'write', 'submit'}
+    assert all(receipt['executed'] is False and receipt['error']['category'] == 'submission_batch'
+               for receipt in receipts.values())
 
 
 async def test_every_request_has_budget_and_raw_usage_even_during_output_correction(monkeypatch):
@@ -468,14 +507,39 @@ async def test_provider_envelope_failures_are_distinct_from_typed_output_validat
     assert raised.value.category == 'malformed_response'
 
 
-async def test_multiple_submission_output_calls_are_rejected_before_execution(monkeypatch):
-    requests = transport(monkeypatch, [response(None, finish='tool_calls', calls=[
-        call('SubmitAnswer', 'first', {'answer': 42}),
-        call('SubmitAnswer', 'second', {'answer': 43})])])
-    spec = ToolSpec('submit.answer', 'Submit answer', Output, side_effect='write',
+AMBIGUOUS_SUBMISSIONS = [call('SubmitAnswer', 'first', {'answer': 42}), call('SubmitAnswer', 'second', {'answer': 43})]
+
+
+def submit_spec():
+    return ToolSpec('submit.answer', 'Submit answer', Output, side_effect='write',
         idempotency_key=lambda value: str(value.answer), submission=True, submission_schema=Output)
+
+
+async def test_multiple_submission_output_calls_get_batch_receipts_before_execution(monkeypatch):
+    # 与 G1 混合批次一致：多个结构化提交整批回执、均不执行，模型据回执重试单个提交。
+    requests = transport(monkeypatch, [response(None, finish='tool_calls', calls=AMBIGUOUS_SUBMISSIONS),
+        response(None, finish='tool_calls', calls=[call('SubmitAnswer', 'retry', {'answer': 42})])])
+    executed = []
+
+    def execute(name, arguments, call_id):
+        executed.append(call_id)
+        return {'saved': True}
+
+    result = await Gateway(key='fake', stream=False).generate(Output, {}, tools=[submit_spec()],
+                                                              tool_executor=execute)
+    assert result.value.answer == 42 and len(requests) == 2
+    assert executed == ['retry']
+    receipts = tool_receipts(requests[1])
+    assert set(receipts) == {'first', 'second'}
+    assert all(receipt['executed'] is False and receipt['error']['category'] == 'submission_batch'
+               for receipt in receipts.values())
+
+
+async def test_multiple_submission_output_calls_fail_tool_protocol_without_correction_budget(monkeypatch):
+    monkeypatch.setenv('TRACEFIX_TOOL_CORRECTION_ROUNDS', '0')
+    requests = transport(monkeypatch, [response(None, finish='tool_calls', calls=AMBIGUOUS_SUBMISSIONS)])
     with pytest.raises(ModelOutputError) as raised:
-        await Gateway(key='fake', stream=False).generate(Output, {}, tools=[spec],
+        await Gateway(key='fake', stream=False).generate(Output, {}, tools=[submit_spec()],
             tool_executor=lambda *arguments: pytest.fail('ambiguous submission cannot execute'))
     assert raised.value.category == 'tool_protocol'
     assert len(requests) == 1
