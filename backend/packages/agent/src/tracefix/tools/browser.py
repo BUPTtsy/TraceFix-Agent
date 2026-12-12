@@ -11,7 +11,7 @@ from tracefix.model.contracts import ModelOutputError
 from tracefix.runtime.contracts import BrowserAction, Decision, digest
 from tracefix.storage.artifacts import sanitize
 from tracefix.tools.core import estimate_tokens, model_tool_name
-from tracefix.tools.result_files import externalize_result
+from tracefix.tools.result_files import externalize_result, failed_result
 
 # 浏览器结果与普通工具使用相同的默认结果上限。
 BROWSER_RESULT_LIMIT_TOKENS = 4000
@@ -150,5 +150,6 @@ async def bound_browser_result(result, *, tool_name, call_id, store_artifact, st
 
     index = await externalize_result(detail, tool_name=tool_name, call_id=call_id,
                                      store_result_file=store_result_file,
-                                     reader_wire_name=reader_wire_name, fits=fits)
+                                     reader_wire_name=reader_wire_name, fits=fits,
+                                     failed=failed_result(result))
     return {**status, 'artifact_ref': artifact_ref, 'truncated': True, 'result_file': index}

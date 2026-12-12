@@ -226,3 +226,60 @@ async def test_runtime_read_result_file_is_readable_with_context_expand(engine_w
     second_arguments = {**index['read_with']['arguments'], 'offset': first.result['next_offset']}
     second = await pipeline.execute('context.expand', second_arguments, 'page-2')
     assert second.result['span']['start'] == first.result['next_offset']
+
+
+SECRET_VALUE = 'hunter2-secret-value'
+
+
+async def test_result_file_and_preview_redact_secrets_like_audit_archive():
+    output = '\n'.join(f'step {index} ok' for index in range(300)) + f'\npassword={SECRET_VALUE}'
+
+    async def handler(arguments, call_id):
+        return {'config': {'password': SECRET_VALUE}, 'output': output}
+
+    pipeline, _, files = pipeline_for(handler)
+    result = await pipeline.execute('code.read', {'value': 'x'}, 'secret-result')
+    text = files[result.result['result_file']['ref']]
+    assert SECRET_VALUE not in text and SECRET_VALUE not in result.to_content()
+    assert text.count('[REDACTED]') == 2
+    assert result.result['result_file']['content_hash'] == digest(text)
+
+
+async def test_browser_result_file_redacts_secrets():
+    files, store_text = file_store()
+    snapshot = '\n'.join(f'- textbox "field {index}"' for index in range(2000)) + f'\ntoken: {SECRET_VALUE}'
+    result = {'executed': True, 'observation_ref': 'obs', 'observation': {
+        'snapshot': snapshot, 'headers': {'authorization': 'Bearer ' + SECRET_VALUE}}}
+    bounded = await bound_browser_result(result, tool_name='browser.snapshot', call_id='secret',
+        store_artifact=lambda value: 'full.json', store_result_file=store_text, reader_wire_name=None)
+    text = files[bounded['result_file']['ref']]
+    assert SECRET_VALUE not in text and SECRET_VALUE not in json.dumps(bounded, ensure_ascii=False)
+
+
+FAILED_LINE = 'AssertionError: expected checkbox to be checked'
+
+
+async def test_oversized_failure_keeps_status_and_failure_lines_in_index():
+    output = '\n'.join([*(f'step {index} ok' for index in range(400)), FAILED_LINE,
+                        *(f'cleanup {index} done' for index in range(40))])
+
+    async def handler(arguments, call_id):
+        return {'passed': False, 'exit_code': 1, 'output': output, 'cwd': '/workspace'}
+
+    pipeline, _, _ = pipeline_for(handler, limit=400)
+    result = await pipeline.execute('code.read', {'value': 'x'}, 'failed-command')
+    index = result.result['result_file']
+    assert index['status'] == {'passed': False, 'exit_code': 1}
+    assert index['failed'] is True
+    assert FAILED_LINE in index['failure_lines']
+    assert pipeline.count_tokens(result.to_content()) <= 400
+
+
+async def test_successful_oversized_result_has_no_failure_marker():
+    async def handler(arguments, call_id):
+        return {'passed': True, 'exit_code': 0, 'output': '\n'.join(f'ok {index}' for index in range(400))}
+
+    pipeline, _, _ = pipeline_for(handler)
+    index = (await pipeline.execute('code.read', {'value': 'x'}, 'ok-command')).result['result_file']
+    assert index['status'] == {'passed': True, 'exit_code': 0}
+    assert 'failed' not in index and 'failure_lines' not in index

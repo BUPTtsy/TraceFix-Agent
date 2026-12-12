@@ -1,5 +1,6 @@
 """请求内工具历史的选择性摘要压缩与缓存友好的消息排列。"""
 import copy
+import dataclasses
 import json
 
 import httpx
@@ -309,3 +310,53 @@ def test_engine_records_compaction_artifacts_and_event(tmp_path):
     assert payload['tokens_before'] == 900 and payload['tokens_after'] == 300
     assert payload['removed_tool_call_ids'] == ['read-1']
     assert payload['summary_ref'] == refs['summary_ref'] and payload['history_ref'] == refs['history_ref']
+
+
+def bash_receipt(call_id, result):
+    return json.dumps({'call_id': call_id, 'name': 'Bash', 'result': result, 'isError': False,
+                       'executed': True}, ensure_ascii=False)
+
+
+def one_round(call_id, name, arguments, content):
+    return [{'role': 'assistant', 'content': None, 'tool_calls': [call(call_id, name, arguments)]},
+            {'role': 'tool', 'tool_call_id': call_id, 'name': name, 'content': content}]
+
+
+def failure_section(text):
+    start = text.index('## 失败')
+    following = [text.index(marker, start + 1) for marker in ('\n## ', f'</{"history_compaction"}>')
+                 if marker in text[start + 1:]]
+    return text[start:min(following)]
+
+
+def test_short_single_line_failure_assertion_is_kept_in_failure_section():
+    from tracefix.model.compaction import summarize_history
+    messages = one_round('bash-short', 'Bash', {'command': 'npm test'},
+                         bash_receipt('bash-short', {'passed': False, 'exit_code': 1, 'output': FAILED_ASSERTION}))
+    text, _ = summarize_history(messages, ToolRegistry(TOOLS), 'DIAGNOSE', {})
+    assert FAILED_ASSERTION in failure_section(text)
+
+
+async def test_externalized_bash_failure_stays_in_failure_section_with_assertion_and_tail():
+    from tracefix.model.compaction import summarize_history
+    from tracefix.tools.core import ToolPipeline
+    output = '\n'.join([*(f'test {index} ok' for index in range(400)), FAILED_ASSERTION,
+                        *(f'teardown {index}' for index in range(40))])
+
+    async def operation(name, intent, perform, *, idempotency_key):
+        return await perform()
+
+    files = {}
+    bounded_bash = dataclasses.replace(BASH, output_limit_tokens=300)
+    pipeline = ToolPipeline(ToolRegistry([READ, GREP, bounded_bash]), {'Bash': lambda arguments, call_id: {
+        'passed': False, 'exit_code': 1, 'output': output}}, Phase.DIAGNOSE, operation=operation,
+        store_artifact=lambda value: 'full.json',
+        store_result_file=lambda text: files.setdefault('result.txt', text) and 'result.txt')
+    result = await pipeline.execute('Bash', {'command': 'npm test'}, 'bash-long')
+    assert result.truncated and 'result_file' in result.result
+    messages = one_round('bash-long', 'Bash', {'command': 'npm test'}, result.to_content())
+    text, _ = summarize_history(messages, ToolRegistry(TOOLS), 'DIAGNOSE', {})
+    failures = failure_section(text)
+    assert FAILED_ASSERTION in failures and 'teardown 39' in failures
+    assert '"exit_code":1' in failures and 'result.txt' in failures
+    assert '## 已执行的副作用' not in text

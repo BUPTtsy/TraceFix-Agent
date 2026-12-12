@@ -7,9 +7,12 @@ from __future__ import annotations
 
 import inspect
 import json
+import re
 from collections.abc import Callable
+from dataclasses import dataclass
 
 from tracefix.runtime.contracts import digest
+from tracefix.storage.artifacts import redact, sanitize
 
 # 分页读取通道：已有的 context.expand 工具，按 Run 作用域读取 artifact。
 RESULT_READER_TOOL = 'context.expand'
@@ -22,11 +25,49 @@ PREVIEW_TAIL_LINES = 8
 PREVIEW_LINE_CHARS = 160
 # 超长单行按固定宽度折行，保证单行 JSON 或压缩源码也能分页。
 WRAP_LINE_CHARS = 1000
-# 索引超出结果上限时依次收缩预览，优先保留尾部。
-PREVIEW_FALLBACKS = ((PREVIEW_HEAD_LINES, PREVIEW_TAIL_LINES), (0, PREVIEW_TAIL_LINES), (0, 3), (0, 1), (0, 0))
+# 失败结果在索引中保留的断言/异常行数上限。
+FAILURE_LINE_LIMIT = 5
+# 索引超出结果上限时依次收缩（头部行数, 尾部行数, 失败断言行数）；失败结果至少保留最后一条断言。
+PREVIEW_FALLBACKS = ((PREVIEW_HEAD_LINES, PREVIEW_TAIL_LINES, FAILURE_LINE_LIMIT),
+                     (0, PREVIEW_TAIL_LINES, FAILURE_LINE_LIMIT), (0, 3, 3), (0, 1, 1), (0, 0, 1))
 PAGING_GUIDE = ('按行分页读取：offset 为起始行号（从 1 开始），limit 为本页行数（不超过 {limit}）；'
                 '返回的 next_offset 是下一页起点，remaining 为 0 表示已读完。')
 NO_READER_GUIDE = '当前阶段没有可用的分页读取工具；完整结果已存档，可按 ref 在审计记录中查看。'
+# 失败识别规则：文本中的断言/异常行，以及结构化结果中的失败或未决状态。历史压缩共用同一规则。
+FAILURE_TEXT = re.compile(r'error|exception|fail|traceback|assert|错误|失败|异常|断言', re.I)
+UNRESOLVED_MARKERS = ('unknown', 'waiting', 'pending', 'running', 'failed', 'cancelled', 'canceled')
+# 落盘后仍保留在索引中的结构化状态字段，历史压缩据此识别失败而不必回读结果文件。
+RESULT_STATUS_FIELDS = ('passed', 'exit_code', 'is_error', 'isError', 'executed', 'status',
+                        'operation_status', 'action_status')
+STATUS_VALUE_CHARS = 200
+
+
+def failed_result(value) -> bool:
+    """失败、错误或未决结果；落盘索引的 failed 标记和历史压缩都按此判定。"""
+    if isinstance(value, list):
+        return any(failed_result(item) for item in value)
+    if not isinstance(value, dict):
+        return False
+    if (value.get('error') or value.get('isError') or value.get('is_error') or value.get('failed') is True
+            or value.get('passed') is False or value.get('executed') is False):
+        return True
+    for status_field in ('status', 'operation_status', 'business_outcome'):
+        status = value.get(status_field)
+        if isinstance(status, str) and any(marker in status.casefold() for marker in UNRESOLVED_MARKERS):
+            return True
+    exit_code = value.get('exit_code')
+    if isinstance(exit_code, int) and not isinstance(exit_code, bool) and exit_code != 0:
+        return True
+    return any(failed_result(item) for item in value.values())
+
+
+def result_status(value) -> dict:
+    """结果顶层的标量状态字段；超长字符串不算状态。"""
+    if not isinstance(value, dict):
+        return {}
+    return {key: value[key] for key in RESULT_STATUS_FIELDS if key in value and (
+        value[key] is None or isinstance(value[key], (bool, int, float))
+        or isinstance(value[key], str) and len(value[key]) <= STATUS_VALUE_CHARS)}
 
 
 async def _resolve(value):
@@ -81,31 +122,52 @@ def _preview(lines: list[str], head_lines: int, tail_lines: int) -> dict:
             'omitted_lines': len(lines) - head_count - tail_count}
 
 
-def result_file_index(*, ref: str, tool_name: str, text: str, reader_wire_name: str | None,
-                      head_lines=PREVIEW_HEAD_LINES, tail_lines=PREVIEW_TAIL_LINES) -> dict:
-    lines = text.splitlines()
-    read_with = None
-    if reader_wire_name:
-        read_with = {'tool': reader_wire_name, 'arguments': {
-            'ref': ref, 'offset': 1, 'limit': RESULT_PAGE_LINES, 'max_chars': RESULT_PAGE_MAX_CHARS}}
-    return {'ref': ref, 'tool': tool_name, 'bytes': len(text.encode('utf-8')), 'lines': len(lines),
-            'content_hash': digest(text), 'preview': _preview(lines, head_lines, tail_lines),
-            'read_with': read_with,
-            'paging': PAGING_GUIDE.format(limit=RESULT_PAGE_LINES) if read_with else NO_READER_GUIDE}
+@dataclass(frozen=True)
+class ResultFile:
+    """已写入的结果文件；按不同预览规模生成索引。"""
+    ref: str
+    tool_name: str
+    text: str
+    reader_wire_name: str | None
+    status: dict
+    failed: bool
+
+    def index(self, head_lines=PREVIEW_HEAD_LINES, tail_lines=PREVIEW_TAIL_LINES,
+              failure_lines=FAILURE_LINE_LIMIT) -> dict:
+        lines = self.text.splitlines()
+        read_with = None
+        if self.reader_wire_name:
+            read_with = {'tool': self.reader_wire_name, 'arguments': {
+                'ref': self.ref, 'offset': 1, 'limit': RESULT_PAGE_LINES, 'max_chars': RESULT_PAGE_MAX_CHARS}}
+        index = {'ref': self.ref, 'tool': self.tool_name, 'bytes': len(self.text.encode('utf-8')),
+                 'lines': len(lines), 'content_hash': digest(self.text), 'status': dict(self.status)}
+        if self.failed:
+            matched = [line for line in lines if FAILURE_TEXT.search(line)]
+            index['failed'] = True
+            index['failure_lines'] = [_clip(line) for line in matched[-failure_lines:]] if failure_lines else []
+        index.update(preview=_preview(lines, head_lines, tail_lines), read_with=read_with,
+                     paging=PAGING_GUIDE.format(limit=RESULT_PAGE_LINES) if read_with else NO_READER_GUIDE)
+        return index
 
 
 async def externalize_result(value, *, tool_name: str, call_id: str, store_result_file: Callable,
-                             reader_wire_name: str | None, fits: Callable[[dict], bool]) -> dict:
-    """写入结果文件并返回能放进结果上限的索引；预览按 PREVIEW_FALLBACKS 逐级收缩。"""
-    text = render_result_file(value)
+                             reader_wire_name: str | None, fits: Callable[[dict], bool],
+                             failed: bool | None = None) -> dict:
+    """脱敏后写入结果文件并返回能放进结果上限的索引；预览按 PREVIEW_FALLBACKS 逐级收缩。
+
+    脱敏复用完整回执存档（Artifacts.put）的 redact/sanitize，文件正文、预览和 hash 一致。
+    failed 为空时按结果本身判定失败；调用方另行保留状态字段时可显式传入。
+    """
+    value = redact(value)
+    text = sanitize(render_result_file(value))
     ref = await _resolve(store_result_file(text))
     if not isinstance(ref, str) or not ref.strip():
         raise RuntimeError(f'工具结果文件存储未返回有效引用：{tool_name}（tool_call_id={call_id}）')
+    result_file = ResultFile(ref, tool_name, text, reader_wire_name, result_status(value),
+                             failed_result(value) if failed is None else failed)
     index = None
-    for head_lines, tail_lines in PREVIEW_FALLBACKS:
-        index = result_file_index(ref=ref, tool_name=tool_name, text=text,
-                                  reader_wire_name=reader_wire_name,
-                                  head_lines=head_lines, tail_lines=tail_lines)
+    for head_lines, tail_lines, failure_lines in PREVIEW_FALLBACKS:
+        index = result_file.index(head_lines, tail_lines, failure_lines)
         if fits(index):
             break
     return index

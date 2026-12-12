@@ -7,8 +7,9 @@ from __future__ import annotations
 
 import json
 import os
-import re
 from dataclasses import dataclass, field
+
+from tracefix.tools.result_files import FAILURE_TEXT, failed_result
 
 COMPACTION_THRESHOLD_ENV = 'TRACEFIX_COMPACTION_THRESHOLD'
 COMPACTION_KEEP_ROUNDS_ENV = 'TRACEFIX_COMPACTION_KEEP_ROUNDS'
@@ -26,8 +27,6 @@ OTHER_BUDGET_CHARS = 6000
 ARGUMENT_CHARS = 300
 NOTE_CHARS = 600
 NOTE_LIMIT = 6
-ERROR_TEXT = re.compile(r'error|exception|fail|traceback|assert|错误|失败|异常|断言', re.I)
-UNRESOLVED_MARKERS = ('unknown', 'waiting', 'pending', 'running', 'failed', 'cancelled', 'canceled')
 STATUS_FIELDS = ('executed', 'passed', 'exit_code', 'status', 'action_status', 'files_changed',
                  'observation_ref', 'artifact_ref')
 SUMMARY_PREAMBLE = ('早期工具调用历史已按确定性规则压缩：原始消息已移出上下文，压缩前完整历史已存档。'
@@ -53,25 +52,6 @@ class CompactionSettings:
         if keep_rounds < 1:
             raise ValueError(f'{COMPACTION_KEEP_ROUNDS_ENV} 必须为正整数：{raw_keep!r}')
         return cls(threshold, keep_rounds)
-
-
-def failed_receipt(value) -> bool:
-    """失败、错误或未决结果；压缩时必须优先保留原文。"""
-    if isinstance(value, list):
-        return any(failed_receipt(item) for item in value)
-    if not isinstance(value, dict):
-        return False
-    if (value.get('error') or value.get('isError') or value.get('is_error')
-            or value.get('passed') is False or value.get('executed') is False):
-        return True
-    for status_field in ('status', 'operation_status', 'business_outcome'):
-        status = value.get(status_field)
-        if isinstance(status, str) and any(marker in status.casefold() for marker in UNRESOLVED_MARKERS):
-            return True
-    exit_code = value.get('exit_code')
-    if isinstance(exit_code, int) and not isinstance(exit_code, bool) and exit_code != 0:
-        return True
-    return any(failed_receipt(item) for item in value.values())
 
 
 def round_starts(messages) -> list[int]:
@@ -128,13 +108,30 @@ class ToolCallRecord:
     @property
     def failed(self) -> bool:
         if isinstance(self.receipt, str):
-            return bool(ERROR_TEXT.search(self.receipt))
-        return failed_receipt(self.receipt)
+            return bool(FAILURE_TEXT.search(self.receipt))
+        return failed_result(self.receipt)
+
+    @property
+    def result_file(self) -> dict:
+        payload = self.payload
+        index = payload.get('result_file') if isinstance(payload, dict) else None
+        return index if isinstance(index, dict) else {}
+
+    @property
+    def status(self) -> dict:
+        """回执与结果中的状态字段；结果已落盘时合并索引保留的结构化状态。"""
+        payload = self.payload if isinstance(self.payload, dict) else {}
+        receipt = self.receipt if isinstance(self.receipt, dict) else {}
+        status = {key: payload.get(key, receipt.get(key)) for key in STATUS_FIELDS
+                  if key in payload or key in receipt}
+        indexed = self.result_file.get('status')
+        if isinstance(indexed, dict):
+            status.update(indexed)
+        return status
 
     def reference(self):
-        payload = self.payload
-        if isinstance(payload, dict) and isinstance(payload.get('result_file'), dict):
-            return payload['result_file'].get('ref')
+        if self.result_file.get('ref'):
+            return self.result_file['ref']
         if isinstance(self.receipt, dict) and self.receipt.get('artifact_ref'):
             return self.receipt['artifact_ref']
         return self.result_ref
@@ -161,27 +158,33 @@ def _failure_entry(record: ToolCallRecord) -> str:
     for key in ('error', 'business_outcome'):
         if receipt.get(key):
             parts.append(f'  {key}: ' + _compact(receipt[key], FAILURE_ERROR_CHARS))
-    payload = record.payload if isinstance(record.payload, dict) else {}
-    status = {key: payload[key] for key in STATUS_FIELDS if key in payload}
+    status = record.status
     if status:
         parts.append('  状态: ' + _compact(status, ARGUMENT_CHARS))
-    parts.extend(_failure_outputs(payload))
+    payload = record.payload if isinstance(record.payload, dict) else {}
+    parts.extend(_failure_outputs(payload, record.result_file))
     reference = record.reference()
     if reference:
         parts.append(f'  完整结果: {reference}')
     return '\n'.join(parts)
 
 
-def _failure_outputs(payload: dict) -> list[str]:
-    """命令输出等长文本只保留尾部原文；已落盘结果使用索引中的尾部预览。"""
+def _failure_outputs(payload: dict, index: dict) -> list[str]:
+    """失败结果的文本字段：短文本（如单行断言）原样保留，长文本只保留尾部原文；
+    已落盘结果使用索引中的失败断言行与尾部预览。"""
     outputs = []
     for key, value in payload.items():
-        if isinstance(value, str) and ('\n' in value or len(value) > ARGUMENT_CHARS):
+        if not isinstance(value, str) or key in STATUS_FIELDS:
+            continue
+        if '\n' in value or len(value) > ARGUMENT_CHARS:
             outputs.append(f'  {key} 尾部原文:\n' + _tail(value, FAILURE_ENTRY_CHARS // 2))
-    index = payload.get('result_file')
-    if isinstance(index, dict):
-        tail = '\n'.join(index.get('preview', {}).get('tail', []))
-        outputs.append('  结果文件尾部预览:\n' + _tail(tail, FAILURE_ENTRY_CHARS // 2))
+        else:
+            outputs.append(f'  {key}: {value}')
+    if index.get('failure_lines'):
+        outputs.append('  失败断言:\n' + _tail('\n'.join(index['failure_lines']), FAILURE_ENTRY_CHARS // 2))
+    tail = index.get('preview', {}).get('tail')
+    if tail:
+        outputs.append('  结果文件尾部预览:\n' + _tail('\n'.join(tail), FAILURE_ENTRY_CHARS // 2))
     return outputs
 
 
@@ -207,10 +210,7 @@ def _read_entry(record: ToolCallRecord) -> str:
 
 
 def _effect_entry(record: ToolCallRecord) -> str:
-    payload = record.payload if isinstance(record.payload, dict) else {}
-    receipt = record.receipt if isinstance(record.receipt, dict) else {}
-    status = {key: payload.get(key, receipt.get(key)) for key in STATUS_FIELDS
-              if key in payload or key in receipt}
+    status = record.status
     return (f'- {record.name} call_id={record.call_id} 参数 {_compact(record.arguments, ARGUMENT_CHARS)}'
             f' → {_compact(status or "已完成", ARGUMENT_CHARS)}')
 
