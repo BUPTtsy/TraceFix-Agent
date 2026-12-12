@@ -205,19 +205,18 @@ async def test_native_refresh_updates_index_and_body_and_keeps_image_and_tool_pa
     first_messages = requests[0]['messages']
     final_messages = requests[1]['messages']
     assert json.loads(first_messages[1]['content'][0]['text'])['context'] == skill_context('inspect')
-    assert json.loads(final_messages[1]['content'][0]['text'])['context'] == after
+    # 同一请求循环内前缀字节不变，刷新后的技能、索引与观测以追加的 context_update 送达。
+    assert final_messages[:2] == first_messages[:2]
     assert first_messages[1]['content'][1] == final_messages[1]['content'][1]
     assert 'outdated' not in first_messages[0]['content']
-    if skill_change != 'keep':
-        assert 'inspect description' not in final_messages[0]['content']
-    assert ('<skill_index>' in final_messages[0]['content']) == (skill_change != 'remove')
-    if skill_change == 'replace':
-        assert 'repair description' in final_messages[0]['content']
+    update = json.loads(final_messages[4]['content'])['context_update']
+    assert final_messages[4]['role'] == 'user'
+    assert update['changed']['observation'] == after['observation']
     if skill_change == 'keep':
-        assert first_messages[0] == final_messages[0]
-        shared = commonprefix([messages[1]['content'][0]['text']
-                               for messages in (first_messages, final_messages)])
-        assert after['skills'][0]['content'] in shared
+        assert 'skills' not in update['changed'] and 'skill_index' not in update['changed']
+    else:
+        assert update['changed']['skill_index'] == after['skill_index']
+        assert update['changed']['skills'] == after['skills']
     assert final_messages[2]['tool_calls'] == [snapshot_call()]
     assert final_messages[2]['reasoning_content'] == 'keep reasoning'
     assert final_messages[3]['tool_call_id'] == 'snapshot-1'

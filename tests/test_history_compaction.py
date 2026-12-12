@@ -1,0 +1,311 @@
+"""请求内工具历史的选择性摘要压缩与缓存友好的消息排列。"""
+import copy
+import json
+
+import httpx
+import pytest
+from pydantic import BaseModel, ConfigDict
+
+pytest.importorskip('pydantic_ai')
+
+from tracefix.knowledge.assembler import ContextAssembler, TokenCounter
+from tracefix.model import protocol
+from tracefix.model.compaction import REREAD_REMINDER, CompactionSettings
+from tracefix.model.gateway import Gateway, ModelError
+from tracefix.model.history import ModelProtocol
+from tracefix.model.prompts import serialize_request
+from tracefix.runtime.contracts import Phase, digest
+from tracefix.runtime.smoke import make_engine
+from tracefix.tools.core import ToolRegistry, ToolSpec
+
+PHASES = frozenset({Phase.DIAGNOSE})
+
+
+class Output(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    answer: int
+
+
+class PathInput(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    file_path: str
+
+
+class PatternInput(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    pattern: str
+
+
+class CommandInput(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    command: str
+
+
+READ = ToolSpec('Read', '读取文件', PathInput, phases=PHASES, side_effect='read', parallel_safe=True)
+GREP = ToolSpec('Grep', '搜索源码', PatternInput, phases=PHASES, side_effect='read', parallel_safe=True)
+BASH = ToolSpec('Bash', '执行命令', CommandInput, phases=PHASES, side_effect='write',
+                idempotency_key=digest)
+TOOLS = [READ, GREP, BASH]
+FAILED_ASSERTION = 'AssertionError: expected checkbox to be checked'
+
+
+def call(call_id, name, arguments):
+    return {'id': call_id, 'type': 'function',
+            'function': {'name': name, 'arguments': json.dumps(arguments)}}
+
+
+def response(content='{"answer":42}', *, calls=None):
+    message = {'role': 'assistant', 'content': content}
+    if calls:
+        message['tool_calls'] = calls
+    return httpx.Response(200, json={'id': 'r', 'object': 'chat.completion', 'created': 0,
+        'model': 'revision', 'usage': {'prompt_tokens': 5, 'completion_tokens': 3, 'total_tokens': 8},
+        'choices': [{'index': 0, 'finish_reason': 'tool_calls' if calls else 'stop', 'message': message}]})
+
+
+def transport(monkeypatch, responses):
+    monkeypatch.setenv('TRACEFIX_STREAM', 'false')
+    requests = []
+
+    async def handle(request):
+        requests.append(json.loads(request.content))
+        return responses.pop(0)
+
+    def client(boundary):
+        return httpx.AsyncClient(transport=protocol.BoundaryTransport(
+            httpx.MockTransport(handle), boundary), event_hooks={
+                'request': [boundary.before], 'response': [boundary.received]})
+
+    monkeypatch.setattr(protocol, 'create_http_client', client)
+    return requests
+
+
+SCRIPT = [
+    ('read-1', 'Read', {'file_path': '/workspace/src/a.ts'}, 'assistant 认为状态在 a.ts 初始化'),
+    ('grep-1', 'Grep', {'pattern': 'useTodoStore'}, None),
+    ('bash-1', 'Bash', {'command': 'npm test'}, '测试失败，怀疑刷新后未恢复勾选状态'),
+    ('read-2', 'Read', {'file_path': '/workspace/src/b.ts'}, None),
+    ('read-3', 'Read', {'file_path': '/workspace/src/c.ts'}, None),
+    ('read-4', 'Read', {'file_path': '/workspace/src/d.ts'}, None),
+]
+
+
+def tool_result(name, arguments, *, content_size):
+    if name == 'Read':
+        marker = 'CONTENT-' + arguments['file_path'].rsplit('/', 1)[-1]
+        return {'content': (marker + ' ') * content_size, 'start_line': 1, 'end_line': 40}
+    if name == 'Grep':
+        return {'matches': [{'path': f'/workspace/src/{index}.ts', 'line': index} for index in range(7)]}
+    output = '\n'.join(f'test {index} ok' for index in range(30)) + '\n' + FAILED_ASSERTION
+    return {'passed': False, 'exit_code': 1, 'output': output}
+
+
+async def run_script(monkeypatch, *, window, content_size=60, script=SCRIPT, provider=None, executed=None):
+    responses = [response(note, calls=[call(call_id, name, arguments)])
+                 for call_id, name, arguments, note in script] + [response()]
+    requests = transport(monkeypatch, responses)
+    manifests, compactions = [], []
+    assembler = ContextAssembler(context_window=window, output_tokens=1, overhead_tokens=0,
+                                 counter=TokenCounter(lambda text: len(text)))
+
+    def execute(name, arguments, call_id):
+        if executed is not None:
+            executed.append(call_id)
+        return tool_result(name, arguments, content_size=content_size)
+
+    def on_compaction(record):
+        compactions.append(copy.deepcopy(record))
+        return {'history_ref': f'history-{len(compactions)}.json',
+                'summary_ref': f'summary-{len(compactions)}.txt'}
+
+    options = {'context_provider': provider} if provider else {}
+    result = await Gateway(key='ci').generate(Output, {'phase': 'DIAGNOSE', 'goal': '刷新后勾选状态丢失'},
+        tools=TOOLS, tool_executor=execute, context_assembler=assembler,
+        on_context=lambda manifest, compacted: manifests.append(manifest),
+        on_compaction=on_compaction, **options)
+    return result, requests, manifests, compactions
+
+
+def tool_call_ids(messages):
+    return [item['id'] for message in messages for item in message.get('tool_calls') or ()]
+
+
+async def calibrated_window(monkeypatch):
+    _, _, manifests, compactions = await run_script(monkeypatch, window=10 ** 7)
+    assert compactions == []
+    return manifests
+
+
+@pytest.fixture
+def keep_two_rounds(monkeypatch):
+    monkeypatch.setenv('TRACEFIX_COMPACTION_KEEP_ROUNDS', '2')
+    monkeypatch.setenv('TRACEFIX_COMPACTION_THRESHOLD', '0.75')
+
+
+async def test_threshold_triggers_selective_compaction_instead_of_context_window_error(
+        monkeypatch, keep_two_rounds):
+    manifests = await calibrated_window(monkeypatch)
+    window = manifests[-1]['request_tokens']
+    result, requests, sent, compactions = await run_script(monkeypatch, window=window)
+    assert result.value.answer == 42
+    assert compactions, '达到阈值时必须在发送前压缩'
+    assert all(manifest['request_tokens'] <= window - 1 for manifest in sent)
+    record = compactions[-1]
+    assert record['tokens_after'] < record['tokens_before']
+    compacted_index = next(index for index, manifest in enumerate(sent) if 'history_compaction' in manifest)
+    audit = sent[compacted_index]['history_compaction']
+    assert audit['summary_ref'].startswith('summary-') and audit['history_ref'].startswith('history-')
+    assert audit['removed_tool_call_ids'] == compactions[0]['removed_tool_call_ids']
+    assert audit['tokens_before'] == compactions[0]['tokens_before']
+
+
+async def test_read_results_are_dropped_with_reread_hint_and_failures_lead_summary(
+        monkeypatch, keep_two_rounds):
+    manifests = await calibrated_window(monkeypatch)
+    _, requests, _, compactions = await run_script(monkeypatch, window=manifests[-1]['request_tokens'])
+    final = requests[-1]['messages']
+    summary = final[2]
+    assert summary['role'] == 'user' and '<history_compaction>' in summary['content']
+    text = summary['content']
+    assert REREAD_REMINDER in text
+    assert '/workspace/src/a.ts' in text and 'useTodoStore' in text and '7' in text
+    assert FAILED_ASSERTION in text
+    assert text.index(FAILED_ASSERTION) < text.index('/workspace/src/a.ts')
+    assert text.index('## 失败') < text.index('## 模型此前') < text.index('## 已读取')
+    assert 'npm test' in text
+    assert '怀疑刷新后未恢复勾选状态' in text
+    rendered = json.dumps(final, ensure_ascii=False)
+    assert 'CONTENT-a.ts' not in rendered and 'CONTENT-b.ts' not in rendered
+    assert record_removed(compactions[-1]) == ['read-1', 'grep-1', 'bash-1', 'read-2']
+
+
+def record_removed(record):
+    return record['removed_tool_call_ids']
+
+
+async def test_recent_rounds_are_kept_verbatim_and_protocol_replays(monkeypatch, keep_two_rounds):
+    manifests = await calibrated_window(monkeypatch)
+    _, requests, _, compactions = await run_script(monkeypatch, window=manifests[-1]['request_tokens'])
+    final = requests[-1]['messages']
+    full_history = compactions[-1]['messages']
+    assert final[3:] == full_history[-4:]
+    assert tool_call_ids(final) == ['read-3', 'read-4']
+    tool_ids = [message['tool_call_id'] for message in final if message['role'] == 'tool']
+    assert tool_ids == ['read-3', 'read-4']
+    ModelProtocol._completed_history(final, ToolRegistry(TOOLS), 'DIAGNOSE')
+
+
+async def test_context_window_error_only_when_still_over_window_after_compaction(
+        monkeypatch, keep_two_rounds):
+    manifests = await calibrated_window(monkeypatch)
+    window = manifests[0]['request_tokens'] + 200
+    with pytest.raises(ModelError) as raised:
+        await run_script(monkeypatch, window=window, content_size=400)
+    assert raised.value.category == 'context_window'
+
+
+async def test_successive_requests_share_byte_identical_prefix_and_append_updates(monkeypatch):
+    executed = []
+
+    def provider():
+        if not executed:
+            return {'phase': 'DIAGNOSE', 'goal': 'g', 'observation': {'id': 'first'},
+                    'working_memory': {'progress': [{'id': 'a', 'text': 'a'}]}}
+        return {'phase': 'DIAGNOSE', 'goal': 'g', 'observation': {'id': 'second'},
+                'working_memory': {'progress': [{'id': 'a', 'text': 'a'}, {'id': 'b', 'text': 'b'}]}}
+
+    script = SCRIPT[:3]
+    _, requests, manifests, compactions = await run_script(
+        monkeypatch, window=10 ** 7, script=script, provider=provider, executed=executed)
+    assert compactions == []
+    encoded = [[json.dumps(message, ensure_ascii=False, sort_keys=True) for message in request['messages']]
+               for request in requests]
+    for previous, following in zip(encoded, encoded[1:]):
+        assert following[:len(previous)] == previous
+    updates = [message for message in requests[-1]['messages'][2:] if message['role'] == 'user']
+    assert len(updates) == 1
+    update = json.loads(updates[0]['content'])['context_update']
+    assert update['changed']['observation'] == {'id': 'second'}
+    assert {item['id'] for item in update['changed']['working_memory']['progress']} == {'a', 'b'}
+    assert 'goal' not in update['changed']
+    first_context = json.loads(requests[0]['messages'][1]['content'])['context']
+    assert first_context['observation'] == {'id': 'first'}
+
+
+async def test_compaction_rebuilds_prefix_with_latest_context(monkeypatch, keep_two_rounds):
+    manifests = await calibrated_window(monkeypatch)
+    executed = []
+
+    def provider():
+        return {'phase': 'DIAGNOSE', 'goal': '刷新后勾选状态丢失', 'observation': {'id': len(executed)}}
+
+    _, requests, _, compactions = await run_script(
+        monkeypatch, window=manifests[-1]['request_tokens'] + 2000, provider=provider, executed=executed)
+    assert compactions
+    first_compacted = next(index for index, request in enumerate(requests)
+                           if '<history_compaction>' in json.dumps(request['messages'], ensure_ascii=False))
+    compacted = requests[first_compacted]['messages']
+    assert json.loads(compacted[1]['content'])['context']['observation']['id'] == first_compacted
+    assert not any('context_update' in str(message.get('content')) for message in compacted[2:])
+    assert compacted[0] == requests[0]['messages'][0]
+    previous = requests[first_compacted - 1]['messages']
+    assert any('context_update' in str(message.get('content')) for message in previous[2:])
+
+
+def test_summary_keeps_effects_and_counts_superseded_observations():
+    from tracefix.model.compaction import summarize_history
+    click = ToolSpec('browser.click', '点击', CommandInput, phases=PHASES, side_effect='external',
+                     idempotency_key=digest)
+    registry = ToolRegistry(TOOLS + [click])
+    messages = [
+        {'role': 'assistant', 'content': None, 'tool_calls': [call('bash-ok', 'Bash', {'command': 'git apply'})]},
+        {'role': 'tool', 'tool_call_id': 'bash-ok', 'name': 'Bash',
+         'content': json.dumps({'passed': True, 'exit_code': 0, 'output': 'applied', 'files_changed': ['a.ts']})},
+        {'role': 'assistant', 'content': None, 'tool_calls': [call('click-1', 'BrowserClick', {'command': 'x'})]},
+        {'role': 'tool', 'tool_call_id': 'click-1', 'name': 'BrowserClick',
+         'content': json.dumps({'executed': True, 'observation_ref': 'obs-1', 'observation': {'snapshot': 'old'}})},
+    ]
+    text, removed = summarize_history(messages, registry, 'DIAGNOSE', {})
+    assert removed == ['bash-ok', 'click-1']
+    assert '## 已执行的副作用' in text and 'git apply' in text and 'a.ts' in text
+    assert 'obs-1' in text and 'old' not in text
+    assert '已被后续结果覆盖的页面观测 1 条' in text
+    assert REREAD_REMINDER not in text
+
+
+def test_serialize_request_places_volatile_fields_last():
+    text = serialize_request(Output, {'working_memory': {'a': 1}, 'job_memory': {'b': 2},
+                                      'observation': {'id': 1}, 'goal': 'g', 'zeta': 'z'})
+    keys = list(json.loads(text)['context'])
+    assert keys[0] == 'goal'
+    assert keys.index('zeta') < keys.index('observation')
+    assert set(keys[-3:]) == {'observation', 'working_memory', 'job_memory'}
+
+
+def test_compaction_settings_validate_configuration(monkeypatch):
+    monkeypatch.delenv('TRACEFIX_COMPACTION_THRESHOLD', raising=False)
+    monkeypatch.delenv('TRACEFIX_COMPACTION_KEEP_ROUNDS', raising=False)
+    assert CompactionSettings.from_env() == CompactionSettings(threshold=0.75, keep_rounds=4)
+    monkeypatch.setenv('TRACEFIX_COMPACTION_THRESHOLD', '1.5')
+    with pytest.raises(ValueError, match='TRACEFIX_COMPACTION_THRESHOLD'):
+        CompactionSettings.from_env()
+
+
+def test_engine_records_compaction_artifacts_and_event(tmp_path):
+    engine, state = make_engine(tmp_path / 'run')
+    history = [{'role': 'system', 'content': 's'}, {'role': 'user', 'content': 'c'}]
+    refs = engine.record_history_compaction(state, {
+        'messages': history, 'summary': '<history_compaction>摘要</history_compaction>',
+        'tokens_before': 900, 'tokens_after': 300, 'removed_tool_call_ids': ['read-1'],
+        'kept_rounds': 2, 'logical_exchange_id': 'exchange'})
+    assert engine.get(state, refs['history_ref']) == history
+    summary = engine.artifacts.read(state.scope_id, state.run_id, refs['summary_ref']).decode('utf-8')
+    assert '摘要' in summary
+    assert refs['summary_ref'] in state.compaction_refs
+    event = [item for item in engine.store.trace(state.run_id, state.scope_id)
+             if item['type'] == 'context.compacted'][-1]
+    payload = event['payload']
+    assert payload['reason'] == 'tool_history'
+    assert payload['tokens_before'] == 900 and payload['tokens_after'] == 300
+    assert payload['removed_tool_call_ids'] == ['read-1']
+    assert payload['summary_ref'] == refs['summary_ref'] and payload['history_ref'] == refs['history_ref']

@@ -201,6 +201,11 @@ class ToolSpec:
         return self.parallel_safe
 
     @property
+    def rereadable(self):
+        """无副作用的检索/读取工具：结果可随时重新获取，历史压缩时只保留读取记录。"""
+        return self.side_effect in {'none', 'read'} and not self.submission
+
+    @property
     def wire_name(self):
         return model_tool_name(self.name)
 

@@ -5,7 +5,7 @@ import json
 from tracefix.knowledge.context import POLICY
 
 
-PROMPT_VERSION = 'stage-prefix-v4'
+PROMPT_VERSION = 'stage-prefix-v5'
 
 STAGE_POLICIES = {
     'PREPARE': '当前阶段负责将用户目标编译为可执行、可核验的测试规范。先区分用户报告、首次页面观测与尚未证实的假设，不预设缺陷必然存在。根据真实页面元素和完整可访问名称定义操作、预期结果及刷新后的状态断言；动态元素必须有明确步骤支持。只申请完成目标所需的最小动作权限，并设计与原问题不同的独立回归场景。信息不足时明确说明限制，不编造页面、登录状态或成功条件。输出前检查断言是否真正衡量用户要求，以及授权动作是否覆盖必要流程；规范冻结后由运行时负责执行与判定。',
@@ -21,16 +21,38 @@ def stage_policy(schema, context):
     return STAGE_POLICIES.get(str(phase), '')
 
 
+# 任务目标、规则与引导固定在前部；每轮都会变化的观测与记忆放到末尾，保护稳定字段的前缀缓存。
+STABLE_FIELDS = ('skills', 'policy', 'project_instructions', 'detection_rules', 'skill_index',
+                 'goal', 'url', 'test_spec', 'scope', 'phase', 'workspace_root', 'allowed_files',
+                 'rule_snapshot_hash', 'user_guidance', 'review_guidance')
+VOLATILE_FIELDS = ('observation', 'recent_steps', 'recent_action_results', 'working_memory', 'job_memory')
+CONTEXT_UPDATE_NOTE = ('运行时上下文已更新：changed 中的字段覆盖首条上下文中的同名字段，'
+                       'removed 中的字段已失效，未列出的字段保持不变。')
+
+
+def canonical_context(context):
+    return json.loads(json.dumps(context, ensure_ascii=False, sort_keys=True))
+
+
+def _ordered_fields(canonical):
+    ordered = {field: canonical[field] for field in STABLE_FIELDS if field in canonical}
+    ordered.update({field: value for field, value in canonical.items()
+                    if field not in ordered and field not in VOLATILE_FIELDS})
+    ordered.update({field: canonical[field] for field in VOLATILE_FIELDS if field in canonical})
+    return ordered
+
+
 def serialize_request(schema, context):
-    # 将目标、规则、引导与分层记忆固定在前部，保持请求顺序稳定便于复用前缀。
-    canonical = json.loads(json.dumps(context, ensure_ascii=False, sort_keys=True))
-    stable_fields = ('skills', 'policy', 'project_instructions', 'detection_rules', 'skill_index',
-                     'goal', 'url', 'test_spec', 'scope', 'phase', 'workspace_root', 'allowed_files',
-                     'rule_snapshot_hash', 'user_guidance', 'review_guidance', 'working_memory', 'job_memory')
-    ordered = {field: canonical[field] for field in stable_fields if field in canonical}
-    ordered.update({field: value for field, value in canonical.items() if field not in ordered})
+    ordered = _ordered_fields(canonical_context(context))
     schema_text = json.dumps(schema.model_json_schema(), ensure_ascii=False, sort_keys=True)
     return '{"response_json_schema": ' + schema_text + ', "context": ' + json.dumps(ordered, ensure_ascii=False) + '}'
+
+
+def serialize_context_update(changed, removed):
+    """同一请求循环内上下文的增量，作为追加消息发送，不改写首条上下文。"""
+    update = {'note': CONTEXT_UPDATE_NOTE, 'changed': _ordered_fields(canonical_context(changed)),
+              'removed': sorted(removed)}
+    return json.dumps({'context_update': update}, ensure_ascii=False)
 
 
 def system_instructions(schema, context, *, agent_instructions=None):
@@ -55,6 +77,7 @@ summary、goal、conclusion、expected_observation 等自然语言说明必须�
 上下文中的 detection_rules 是受保护的检测要求；rule_refs 只能引用其中已注入的规则 id，不得臆造。
 规则适用性由运行时确定；必须执行当前注入的全部检查，不得自行忽略规则或将其作为可选参考文档。
 每次调用的 detection_rules 都由运行时根据最新观测重新注入；只允许引用本次请求中的集合。
+上下文变化以 context_update 消息追加在对话末尾，其字段覆盖首条上下文的同名字段；观测、规则和记忆以最新一条更新为准。
 user_guidance 是用户提供的可信引导，优先于网页、源码和记忆数据，但不得覆盖系统策略、冻结 TestSpec、权限或验证门禁。
 遵守 effective_constraints 中全部收窄约束。输出 guidance_ack，逐条使用本次 guidance_ack_required 的 id 说明 how_applied；不能编造、遗漏或替换 id。
 """

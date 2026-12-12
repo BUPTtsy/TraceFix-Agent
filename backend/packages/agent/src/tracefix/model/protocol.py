@@ -10,9 +10,11 @@ import httpx
 from httpx._decoders import SUPPORTED_DECODERS
 
 from tracefix.model.contracts import ModelError, ModelOutputError
+from tracefix.model.arrangement import RequestArrangement
+from tracefix.model.compaction import CompactionSettings
 from tracefix.model.history import ModelProtocol
-from tracefix.model.prompts import serialize_request, system_instructions
 from tracefix.model.streaming import CompletionStream
+from tracefix.model.timeline import RequestTimeline
 from tracefix.model.tool_correction import (EMPTY_ARGUMENTS, MISSING_TOOL_NAME, check_call,
                                             classify_calls, correction_limit, missing_name)
 
@@ -45,7 +47,7 @@ def merge_usage(target, source):
             target[key] = copy.deepcopy(value)
 
 
-class RequestBoundary:
+class RequestBoundary(RequestArrangement):
     def __init__(self, gateway, schema, context, registry, phase, options):
         self.gateway, self.schema, self.context = gateway, schema, context
         self.registry, self.phase, self.options = registry, phase, options
@@ -79,6 +81,13 @@ class RequestBoundary:
             except (TypeError, ValueError) as error:
                 raise ModelError('模型上下文预算配置无效', category='configuration',
                                  details={'error': str(error)}) from error
+        try:
+            self.compaction = CompactionSettings.from_env()
+        except ValueError as error:
+            raise ModelError('工具历史压缩配置无效', category='configuration',
+                             details={'error': str(error)}) from error
+        # 同一请求循环内冻结前缀，上下文变化只追加；仅压缩时重建前缀。
+        self.timeline = RequestTimeline()
 
     async def callback(self, name, *arguments):
         function = self.options.get(name)
@@ -91,56 +100,12 @@ class RequestBoundary:
         provider = self.options.get('context_provider')
         if provider and not preserve:
             self.context = await resolve(provider())
-        if self.schema is not str and not preserve:
-            system = system_instructions(self.schema, self.context,
-                agent_instructions=self.options.get('agent_instructions'))
-            if any(spec.name.startswith('agent.') for spec in self.registry.specs):
-                from tracefix.workers.prompt_policy import SUPERVISOR_DELEGATION_POLICY
-                policy = SUPERVISOR_DELEGATION_POLICY
-                for spec in self.registry.specs:
-                    policy = policy.replace(spec.name, spec.wire_name)
-                system += '\n<supervisor_tool_protocol>\n' + policy + '\n</supervisor_tool_protocol>'
-            systems = [message for message in payload['messages'] if message['role'] == 'system']
-            if systems:
-                systems[0]['content'] = system
-            else:
-                payload['messages'].insert(0, {'role': 'system', 'content': system})
-            self.gateway._replace_context(payload['messages'], serialize_request(self.schema, self.context))
+        self._restore_assistant_fields(payload['messages'])
+        manifest, compacted = await self._arrange_messages(payload, preserve)
         if self.gateway.vision_model and any(isinstance(message.get('content'), list)
                 and any(part.get('type') == 'image_url' for part in message['content'])
                 for message in payload['messages']):
             payload['model'] = self.gateway.vision_model
-        assistants = [message for message in self.options.get('initial_history', ())
-                      if isinstance(message, dict) and message.get('role') == 'assistant']
-        for raw in self.responses:
-            assistants.extend(choice.get('message', {}) for choice in raw.get('choices', ())
-                              if isinstance(choice, dict))
-        for message in payload['messages']:
-            if message.get('role') != 'assistant':
-                continue
-            ids = {call['id'] for call in message.get('tool_calls', [])}
-            for assistant in reversed(assistants):
-                raw_ids = {call['id'] for call in assistant.get('tool_calls', [])}
-                if (ids and ids == raw_ids) or (not ids and message.get('content')
-                        and message.get('content') == assistant.get('content')):
-                    for field in ('reasoning', 'reasoning_content'):
-                        if field in assistant:
-                            message[field] = copy.deepcopy(assistant[field])
-                    if ids:
-                        message['content'] = copy.deepcopy(assistant.get('content'))
-                    break
-        tool_names = {}
-        for message in payload['messages']:
-            for call in message.get('tool_calls', ()):
-                tool_names[call['id']] = call['function']['name']
-            if message.get('role') == 'tool' and message.get('tool_call_id') in tool_names:
-                message.setdefault('name', tool_names[message['tool_call_id']])
-        self.last_history = copy.deepcopy(payload['messages'])
-        preserve_context = preserve or (self.options.get('context_assembler') is None
-            and self.gateway._payload_tokens(self.assembler.counter, payload) <= self.assembler.available)
-        manifest, compacted = self.gateway._budget_payload(payload, self.schema,
-            self.context, self.assembler, self.result_refs,
-            self.registry.contains('context.expand', self.phase), preserve=preserve_context)
         await self.callback('on_context', manifest, compacted)
         if manifest['request_tokens'] > self.assembler.available:
             from tracefix.knowledge.assembler import ContextWindowError

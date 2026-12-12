@@ -1,11 +1,11 @@
-"""History validation, canonical tool names and evidence-aware request budgeting."""
+"""History validation, canonical tool names and request context budgeting."""
 import copy
 import json
 from pydantic_core import to_json
-from tracefix.model.prompts import serialize_request
+from tracefix.model.prompts import canonical_context, serialize_request
 from tracefix.model.tool_correction import is_rejection
 from tracefix.runtime.contracts import digest
-from tracefix.tools.core import ToolRegistry, ToolSpec, model_tool_name
+from tracefix.tools.core import ToolRegistry, ToolSpec
 from tracefix.tools.browser import browser_action, native_browser_tools
 
 
@@ -171,124 +171,6 @@ class ModelProtocol:
                 part['image_url'] = {'url': '[IMAGE]'}
         return counter.count(bounded) + image_count * 4096
 
-    @classmethod
-    def _protected_tool_result(cls, value):
-        if isinstance(value, list):
-            return any(cls._protected_tool_result(item) for item in value)
-        if not isinstance(value, dict):
-            return False
-        if (value.get('error') or value.get('isError') or value.get('is_error')
-                or value.get('passed') is False or value.get('executed') is False):
-            return True
-        for field in ('status', 'operation_status', 'business_outcome'):
-            status = value.get(field)
-            if isinstance(status, str) and any(marker in status.casefold() for marker in
-                    ('unknown', 'waiting', 'pending', 'running', 'failed', 'cancelled', 'canceled')):
-                return True
-        return any(cls._protected_tool_result(item) for item in value.values())
-
-    @classmethod
-    def _project_tool_message(cls, message, metadata):
-        if not isinstance(message, dict) or message.get('role') != 'tool':
-            return False
-        reference = metadata.get('result_ref') if isinstance(metadata, dict) else None
-        content = message.get('content')
-        binding = metadata.get('binding') if isinstance(metadata, dict) else None
-        if (not isinstance(reference, str) or not reference.strip() or not isinstance(content, str)
-                or metadata.get('expandable') is not True
-                or metadata.get('content_hash') != digest(content)
-                or len(content) > 16000 or len(content.splitlines()) > 200
-                or not isinstance(binding, dict)
-                or not {'scope_id', 'source_manifest', 'patch_hash', 'environment_digest',
-                        'test_spec_hash'}.issubset(binding)):
-            return False
-        try:
-            original = json.loads(content)
-        except (TypeError, ValueError):
-            return False
-        if not isinstance(original, dict) or cls._protected_tool_result(original):
-            return False
-        projected = copy.deepcopy(original)
-        name = message.get('name', '')
-        browser_fields = {'isError', 'is_error', 'executed', 'error', 'business_outcome',
-                          'observation_ref', 'observation', 'receipt', 'operation_id',
-                          'status', 'operation_status', 'artifact_ref', 'result_ref', 'truncated'}
-        result_fields = {'call_id', 'name', 'result', 'isError', 'is_error', 'executed',
-                         'error', 'artifact_ref', 'truncated'}
-        if name in {'BrowserNavigate', 'BrowserClick', 'BrowserType', 'BrowserSelect',
-                    'BrowserPress', 'BrowserSnapshot'}:
-            observation = original.get('observation')
-            if (not set(original).issubset(browser_fields) or original.get('executed') is not True
-                    or not isinstance(observation, dict)
-                    or not isinstance(observation.get('snapshot'), str)):
-                return False
-            projected['observation']['snapshot'] = '[历史观测正文已投影；按 tool_history_ref 展开，已结算动作不得重放]'
-            omitted_fields = ['observation.snapshot']
-        elif name == 'Bash':
-            result = original.get('result')
-            if (not set(original).issubset(result_fields)
-                    or original.get('call_id') != message.get('tool_call_id')
-                    or model_tool_name(str(original.get('name', ''))) != name
-                    or original.get('executed') is not True or not isinstance(result, dict)
-                    or not set(result).issubset({'passed', 'exit_code', 'output', 'files_changed',
-                                                'discarded_changes', 'cwd'})
-                    or result.get('passed') is not True or result.get('exit_code') != 0
-                    or not isinstance(result.get('output'), str)):
-                return False
-            projected['result']['output'] = '[历史命令正文已投影；按 tool_history_ref 展开，已结算动作不得重放]'
-            omitted_fields = ['result.output']
-        else:
-            return False
-        projected['tool_history_ref'] = {
-            'result_ref': reference, 'channel': 'tool_content',
-            'content_hash': digest(content), 'content_length': len(content),
-            'coverage': 'projected', 'omitted_fields': omitted_fields,
-            'binding': copy.deepcopy(binding),
-            'lookup_hint': {'tool': 'context.expand', 'ref': reference,
-                            'channel': 'tool_content', 'max_chars': 16000}}
-        message['content'] = json.dumps(projected, ensure_ascii=False, separators=(',', ':'))
-        return True
-
-    @staticmethod
-    def _tool_history_candidates(messages):
-        groups = []
-        pending = set()
-        indexes = []
-        for index, message in enumerate(messages):
-            if message.get('role') == 'assistant' and message.get('tool_calls'):
-                if pending:
-                    return []
-                pending = {call['id'] for call in message['tool_calls']}
-                indexes = []
-            elif message.get('role') == 'tool':
-                call_id = message.get('tool_call_id')
-                if call_id not in pending:
-                    return []
-                pending.remove(call_id)
-                indexes.append(index)
-                if not pending:
-                    groups.append(indexes)
-            elif pending:
-                return []
-        if pending:
-            return []
-        return [index for group in groups[:-1] for index in group]
-
-    @classmethod
-    def _project_next_tool(cls, payload, tool_result_refs, counter, candidates):
-        before = cls._payload_tokens(counter, payload)
-        while candidates:
-            index = candidates.pop(0)
-            message = payload['messages'][index]
-            call_id = message.get('tool_call_id')
-            original_content = message.get('content')
-            if not cls._project_tool_message(message, tool_result_refs.get(call_id)):
-                continue
-            if cls._payload_tokens(counter, payload) < before:
-                return call_id
-            message['content'] = original_content
-        return None
-
     @staticmethod
     def _replace_context(messages, text):
         for message in messages:
@@ -313,57 +195,51 @@ class ModelProtocol:
         return cls._payload_tokens(counter, overhead)
 
     @classmethod
-    def _budget_payload(cls, payload, schema, context, assembler, tool_result_refs,
-                        can_expand, *, preserve=False):
+    def _fit_context(cls, payload, schema, context, assembler, *, assemble):
+        """把上下文写入首条 user 消息；需要时按剩余预算组装。返回（组装结果, 模型可见上下文）。"""
+        if not assemble:
+            cls._replace_context(payload['messages'], serialize_request(schema, context))
+            return None, canonical_context(context)
+        extra_tokens = cls._protocol_tokens(payload, schema, assembler.counter)
+        assembly = assembler.assemble(context, extra_tokens=extra_tokens)
+        cls._replace_context(payload['messages'], serialize_request(schema, assembly.context))
+        assembly = cls._correct_fit(payload, schema, context, assembler, assembly, extra_tokens)
+        return assembly, canonical_context(assembly.context)
+
+    @classmethod
+    def _correct_fit(cls, payload, schema, context, assembler, assembly, extra_tokens):
+        """计数器与序列化存在偏差时最多校正三次，只接受确实减少 token 的组装。"""
         from tracefix.knowledge.assembler import ContextWindowError
 
         counter = assembler.counter
-        before = cls._payload_tokens(counter, payload)
-        candidates = cls._tool_history_candidates(payload['messages']) if can_expand else []
-        projected = []
-        assembly = None
-        extra_tokens = cls._protocol_tokens(payload, schema, counter)
-        if not preserve and schema is not str:
-            while True:
-                try:
-                    assembly = assembler.assemble(context, extra_tokens=extra_tokens)
-                    break
-                except ContextWindowError:
-                    call_id = cls._project_next_tool(payload, tool_result_refs, counter, candidates)
-                    if call_id is None:
-                        raise
-                    projected.append(call_id)
-                    extra_tokens = cls._protocol_tokens(payload, schema, counter)
-            cls._replace_context(payload['messages'], serialize_request(schema, assembly.context))
-            for correction in range(3):
-                required = cls._payload_tokens(counter, payload)
-                if required <= assembler.available:
-                    break
-                adjusted_extra = extra_tokens + required - assembler.available
-                try:
-                    adjusted = assembler.assemble(context, extra_tokens=adjusted_extra)
-                except ContextWindowError:
-                    break
-                proposal = copy.deepcopy(payload)
-                cls._replace_context(proposal['messages'], serialize_request(schema, adjusted.context))
-                if cls._payload_tokens(counter, proposal) >= required:
-                    break
-                payload['messages'] = proposal['messages']
-                assembly = adjusted
-                extra_tokens = adjusted_extra
-        required = cls._payload_tokens(counter, payload)
-        while required > assembler.available:
-            call_id = cls._project_next_tool(payload, tool_result_refs, counter, candidates)
-            if call_id is None:
-                break
-            projected.append(call_id)
+        for _ in range(3):
             required = cls._payload_tokens(counter, payload)
+            if required <= assembler.available:
+                break
+            adjusted_extra = extra_tokens + required - assembler.available
+            try:
+                adjusted = assembler.assemble(context, extra_tokens=adjusted_extra)
+            except ContextWindowError:
+                # 校正失败保留上一次组装结果，最终由请求总量检查决定是否暂停。
+                break
+            proposal = copy.deepcopy(payload)
+            cls._replace_context(proposal['messages'], serialize_request(schema, adjusted.context))
+            if cls._payload_tokens(counter, proposal) >= required:
+                break
+            payload['messages'] = proposal['messages']
+            assembly, extra_tokens = adjusted, adjusted_extra
+        return assembly
+
+    @classmethod
+    def _request_manifest(cls, payload, schema, context, assembler, assembly, tokens_before):
+        counter = assembler.counter
+        required = cls._payload_tokens(counter, payload)
         if assembly is not None:
             manifest = copy.deepcopy(assembly.manifest)
         else:
             manifest = {'version': 'tracefix/context/1', 'counter': counter.name,
                         'exact_tokenizer': counter.exact, 'context_window': assembler.context_window,
-                        'input_limit': assembler.available, 'tokens_before': before,
+                        'input_limit': assembler.available, 'tokens_before': tokens_before,
                         'tokens_after': required, 'context_hash': digest(context),
                         'blocks': [], 'workset': {}}
         manifest.update(request_tokens=required,
@@ -371,12 +247,4 @@ class ModelProtocol:
                         image_tokens_reserved=sum(4096 for message in payload['messages']
                             if isinstance(message.get('content'), list) for part in message['content']
                             if isinstance(part, dict) and part.get('type') == 'image_url'))
-        if projected:
-            manifest['tool_history_projection'] = {
-                'call_ids': projected, 'coverage': 'artifact_ref',
-                'result_refs': {call_id: tool_result_refs[call_id]['result_ref'] for call_id in projected},
-                'unprojected_call_ids': [message['tool_call_id'] for message in payload['messages']
-                    if message.get('role') == 'tool' and message['tool_call_id'] not in projected]}
-            manifest['tool_history_projected'] = True
-        compacted = bool(projected) or bool(assembly and assembly.compacted)
-        return manifest, compacted
+        return manifest

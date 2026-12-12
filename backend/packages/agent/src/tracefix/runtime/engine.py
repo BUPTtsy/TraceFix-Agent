@@ -866,6 +866,19 @@ class Engine:
     def get(self, s, ref):
         return self.artifacts.json(s.scope_id, s.run_id, ref)
 
+    def record_history_compaction(self, s, record):
+        """请求内工具历史压缩的审计：保存压缩前完整历史与摘要，并发出压缩事件。"""
+        history_ref = self.put(s, record['messages'], name='压缩前完整工具历史')
+        summary_ref = self.put(s, record['summary'], 'txt', name='工具历史压缩摘要')
+        s.compaction_refs.append(summary_ref)
+        self.store.save(s)
+        self.event(s, 'context.compacted', {'reason': 'tool_history', 'summary_ref': summary_ref,
+            'history_ref': history_ref, 'tokens_before': record['tokens_before'],
+            'tokens_after': record['tokens_after'],
+            'removed_tool_call_ids': list(record['removed_tool_call_ids']),
+            'kept_rounds': record['kept_rounds'], 'logical_exchange_id': record.get('logical_exchange_id')})
+        return {'history_ref': history_ref, 'summary_ref': summary_ref}
+
     def tool_result_stores(self, s):
         """工具完整回执与超限结果文件都写入 Run 数据目录，不写入目标仓库工作区。"""
         return {'store_artifact': lambda value: self.put(s, value, name='工具完整结果'),
@@ -1700,7 +1713,8 @@ class Engine:
             generation_kwargs.update(tool_registry=runtime_tools.registry, tool_pipeline=tool_pipeline)
         if getattr(selected_model, 'supports_context_assembler', False):
             # Gateway 支持时由其在每个 attempt 内重新组装，覆盖重试和工具多轮的新上下文。
-            generation_kwargs.update(context_assembler=self.assembler, on_context=context_record)
+            generation_kwargs.update(context_assembler=self.assembler, on_context=context_record,
+                                     on_compaction=lambda record: self.record_history_compaction(s, record))
         else:
             assembly = self.assembler.assemble(ctx)
             ctx = assembly.context
