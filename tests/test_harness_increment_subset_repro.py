@@ -116,22 +116,25 @@ async def test_复现_中间增量因全量TestSpec原问题断言失败而卡�
     started = time.monotonic()
     timed_out = False
     try:
-        output = await asyncio.wait_for(engine.run(state), RUN_TIMEOUT_SECONDS)
+        await asyncio.wait_for(engine.run(state), RUN_TIMEOUT_SECONDS)
     except asyncio.TimeoutError:
-        timed_out, output = True, None
+        timed_out = True
     elapsed = time.monotonic() - started
-
-    job = harness.store.get_job(state.harness_job_id, scope_id=state.scope_id)
-    items = {item.harness_task_id: item
-             for item in harness.store.list_work_items(job.job_id, scope_id=state.scope_id)}
-    sessions = harness.store.list_sessions(job.job_id, scope_id=state.scope_id)
-    coder_sessions = [session for session in sessions if session.kind == 'coder']
 
     # 0. 图自然结束，而不是靠超时兜底。
     assert not timed_out, f'{RUN_TIMEOUT_SECONDS}s 内未结束；增量一已调用 {executor.calls}'
     assert elapsed < RUN_TIMEOUT_SECONDS
+    job = harness.store.get_job(state.harness_job_id, scope_id=state.scope_id)
+    run = assert_increment_two_never_claimed(engine, state, harness, executor, job)
+    patches = assert_single_full_verification(engine, run, executor, job, harness)
+    assert_correction_opens_new_invocation(engine, run, executor, patches)
 
-    # 1. 增量一被多次调用（首次 + 带反馈重试），增量二从未被调用/领取。
+
+def assert_increment_two_never_claimed(engine, state, harness, executor, job):
+    """1–2. 增量一多次调用后交回只读规划，等价计划以 LOOP_DETECTED 收尾，增量二从未被领取。"""
+    items = {item.harness_task_id: item for item in harness.store.list_work_items(job.job_id, scope_id=state.scope_id)}
+    sessions = harness.store.list_sessions(job.job_id, scope_id=state.scope_id)
+    coder_sessions = [session for session in sessions if session.kind == 'coder']
     calls = executor.calls['increment-one']
     assert calls >= 3 and executor.calls.get('increment-two', 0) == 0
     assert executor.feedback_seen == [('increment-one', False)] + [('increment-one', True)] * (calls - 1)
@@ -139,7 +142,6 @@ async def test_复现_中间增量因全量TestSpec原问题断言失败而卡�
     assert items['increment-two'].status == 'PENDING'
     assert len(coder_sessions) == 1 and coder_sessions[0].harness_task_id == 'increment-one'
     assert not any(session.harness_task_id == 'increment-two' for session in sessions)
-
     assert job.status == 'BLOCKED' and job.blocker == 'LOOP_DETECTED'
     assert job.planning_loop['cause'] == 'equivalent_plan' and job.plan_version == 1
     assert len([request for request in executor.requests if request.role == 'initializer']) == 2
@@ -148,8 +150,13 @@ async def test_复现_中间增量因全量TestSpec原问题断言失败而卡�
     assert run.outcome.value == 'LOOP_DETECTED'
     assert '基准哈希不匹配' not in (run.error or '')
     assert events_of(engine, run, 'loop.detected')
+    return run
 
-    # 3. 同一 patch_hash 只完整验证一次：其余候选全部回放缓存失败结果。
+
+def assert_single_full_verification(engine, run, executor, job, harness):
+    """3. 同一 patch_hash 只完整验证一次：其余候选全部回放缓存失败结果。"""
+    calls = executor.calls['increment-one']
+    items = {item.harness_task_id: item for item in harness.store.list_work_items(job.job_id, scope_id=job.scope_id)}
     patches = [patch['patch_hash'] for patch in events_of(engine, run, 'patch.applied')]
     assert len(patches) == calls and len(set(patches)) == 1
     gates = [payload for payload in events_of(engine, run, 'gate.decided') if 'validation' in payload]
@@ -166,8 +173,11 @@ async def test_复现_中间增量因全量TestSpec原问题断言失败而卡�
     assert [(item['kind'], item['passed']) for item in validations] == [
         ('static', True), ('unit', True), ('build', True), ('health', True), ('original', False)]
     assert record['acceptance_refs'] == items['increment-one'].acceptance_refs == job.acceptance_refs
+    return patches
 
-    # 4. 纠偏后发起新的 invocation，prompt 带已失败方案与 loop_warning。
+
+def assert_correction_opens_new_invocation(engine, run, executor, patches):
+    """4. 纠偏后发起新的 invocation，prompt 带已失败方案与 loop_warning。"""
     recoveries = events_of(engine, run, 'recovery.started')
     assert len(recoveries) == 1 and recoveries[0]['recovery']['action'] == 'correct_strategy'
     trace = engine.store.trace(run.run_id, run.scope_id)

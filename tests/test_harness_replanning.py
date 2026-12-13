@@ -5,8 +5,9 @@ import pytest
 from tests.test_harness_graph import create_harness_engine
 from tests.test_harness_store import coder, ledger, postgres_harness_pair  # noqa: F401  两种 store 共用夹具
 from tracefix.agents.claude_sdk_adapter import ExecutionResult
-from tracefix.runtime.contracts import PATCH_FILE_LIMIT
-from tracefix.runtime.harness_contracts import HarnessSession, HarnessWorkItem, TaskPlan
+from tracefix.runtime.contracts import PATCH_FILE_LIMIT, digest
+from tracefix.runtime.harness_contracts import (HarnessFeedback, HarnessSession, HarnessWorkItem, TaskPlan,
+    VerificationRecord)
 from tracefix.storage.harness import HarnessConflict
 
 
@@ -20,6 +21,8 @@ FIX = 'export const persisted = true;\n'
 BAD = 'export const persisted = false;\nexport const prepared = 1;\n'
 EXTRA = 'src/extra.ts'
 OVERFLOW = [f'src/file{index}.ts' for index in range(PATCH_FILE_LIMIT + 1)]
+# 两次纯超量（均在 writable_files 内）改动不同的文件集合。
+SHIFTED = [OVERFLOW, OVERFLOW[1:] + [f'src/file{PATCH_FILE_LIMIT + 1}.ts']]
 
 
 class PlannerScenario:
@@ -37,6 +40,9 @@ class PlannerScenario:
         items = [item]
         if self.mode == 'limit':
             item.update(allowed_files=[SOURCE, *OVERFLOW], writable_files=[SOURCE, *OVERFLOW])
+        if self.mode == 'limit_shift':
+            wide = [SOURCE, *sorted(set(SHIFTED[0]) | set(SHIFTED[1]))]
+            item.update(allowed_files=wide, writable_files=wide)
         if self.accepted and not revised:
             items.insert(0, {**item, 'id': 'first', 'title': '前置'})
             item['depends_on'] = ['first']
@@ -72,6 +78,10 @@ class PlannerScenario:
             (request.workspace / 'src/outside.ts').write_text(FIX, encoding='utf-8')
         elif self.mode in {'overflow', 'limit'} and not payload.get('feedback'):
             for relative in OVERFLOW:
+                (request.workspace / relative).write_text(FIX, encoding='utf-8')
+        elif self.mode == 'limit_shift' and len(self.calls) <= len(SHIFTED):
+            assert not list(request.workspace.glob('src/file*.ts'))
+            for relative in SHIFTED[len(self.calls) - 1]:
                 (request.workspace / relative).write_text(FIX, encoding='utf-8')
         else:
             assert not list(request.workspace.glob('src/file*.ts'))
@@ -109,6 +119,14 @@ async def test_scope_feedback_uses_clean_new_invocation(tmp_path, mode):
     assert feedback['failure']['changed_files'] == sorted(OVERFLOW)
     assert feedback['failure']['excess_count'] == 1
     assert len(scenario.plans) == 1
+
+
+async def test_different_overflow_sets_are_not_a_repeated_violation(tmp_path):
+    engine, state, harness, scenario = await setup_job(tmp_path, 'limit_shift')
+    await engine.run(state)
+    assert harness.job(state).status == 'COMPLETED' and len(scenario.plans) == 1 and len(scenario.calls) == 3
+    second = scenario.calls[2][1]['feedback']['failure']
+    assert second['changed_files'] == sorted(SHIFTED[1]) and second['outside_files'] == []
 
 
 @pytest.mark.parametrize('mode', ['scope', 'unverified', 'blocked'])
@@ -167,9 +185,39 @@ class Crash(RuntimeError):
     pass
 
 
+async def test_loop_registered_before_run_update_is_completed_on_reentry(tmp_path, monkeypatch):
+    engine, state, harness, scenario = await setup_job(tmp_path, 'equivalent')
+
+    def crash_loop(*_args):
+        raise Crash('循环已登记、Run 未更新')
+
+    with monkeypatch.context() as patch:
+        patch.setattr(harness, '_end_planning_loop', crash_loop)
+        await engine.run(state)
+    loop = harness.job(state).planning_loop
+    assert loop['cause'] == 'equivalent_plan'
+    assert engine.store.load(loop['run_id'], state.scope_id).outcome is None
+    await engine.run(engine.store.load(engine.current_run, state.scope_id))
+    run = engine.store.load(loop['run_id'], state.scope_id)
+    assert (run.outcome.value, run.run_status.value) == ('LOOP_DETECTED', 'ABNORMAL')
+    assert sum(event['type'] == 'loop.detected' for event in engine.store.trace(run.run_id, run.scope_id)) == 1
+    assert report_for(engine, harness, state)['outcome'] == 'LOOP_DETECTED'
+
+
 def crash_points(harness, state, boundary):
-    """按 boundary 在申请登记后、安装前、安装后或等待领取时注入一次进程中断。"""
+    """按 boundary 在申请登记后、planner 已登记未启动、封存后写计划前、安装前、安装后或等待领取时注入一次中断。"""
     install, initialize, request_replan = harness.store.install_plan, harness.initialize, harness.store.request_replan
+    execution_request, proposed_plan = harness._execution_request, harness._proposed_plan
+
+    def crash_prepared(engine, current, session, execution, *args):
+        if boundary == 'planner_prepared' and execution.node_kind == 'initializer' and harness.job(current).pending_replan:
+            raise Crash('planner 执行已登记、宿主尚未写入执行目录')
+        return execution_request(engine, current, session, execution, *args)
+
+    def crash_proposed(engine, current, job, proposal):
+        if boundary == 'before_plan_ref' and job.pending_replan:
+            raise Crash('planner 已封存、计划引用尚未写入')
+        return proposed_plan(engine, current, job, proposal)
 
     def crash_request(*args, **kwargs):
         # 意图已在 store 提交、Run 尚未切到 initialize 时中断。
@@ -194,10 +242,12 @@ def crash_points(harness, state, boundary):
         return await initialize(current, active)
 
     return [(harness.store, 'install_plan', crash_install), (harness.store, 'request_replan', crash_request),
-            (harness, 'initialize', crash_waiting)]
+            (harness, 'initialize', crash_waiting), (harness, '_execution_request', crash_prepared),
+            (harness, '_proposed_plan', crash_proposed)]
 
 
-@pytest.mark.parametrize('boundary', ['after_request', 'before_install', 'after_install', 'waiting'])
+@pytest.mark.parametrize('boundary', ['after_request', 'planner_prepared', 'before_plan_ref', 'before_install',
+                                      'after_install', 'waiting'])
 async def test_restart_reuses_revision_and_allows_stop(tmp_path, monkeypatch, boundary):
     engine, state, harness, scenario = await setup_job(tmp_path, 'scope')
     with monkeypatch.context() as patch:
@@ -227,10 +277,10 @@ async def test_restart_reuses_revision_and_allows_stop(tmp_path, monkeypatch, bo
 SCOPE = 'scope'
 
 
-def replan_evidence(ledger, session, failure_key):
+def replan_evidence(ledger, session, failure_key, failure_keys=()):
     failure_ref = ledger.artifacts.put(SCOPE, session.run_id, {'failed_checks': [], 'outside_files': ['x.ts']})
     return {'reason': 'scope_violation', 'failure_key': failure_key, 'evidence_ref': failure_ref,
-            'failure_refs': [failure_ref]}
+            'failure_refs': [failure_ref], 'failure_keys': sorted({failure_key, *failure_keys})}
 
 
 def request(ledger, session, evidence, *, epoch_offset=0):
@@ -239,24 +289,50 @@ def request(ledger, session, evidence, *, epoch_offset=0):
         owner='owner', owner_epoch=job.owner_epoch + epoch_offset)
 
 
-def seal_planner(ledger, session):
+def planner_items(title, task_id='merged'):
+    return [{'id': task_id, 'title': title, 'acceptance_refs': ['original'], 'depends_on': [],
+             'allowed_files': ['src/**'], 'writable_files': ['src/**']}]
+
+
+def seal_execution(ledger, session, node_kind, output):
+    """按真实状态迁移封存一次执行，结果工件与 SDK ExecutionResult 同形。"""
     job = ledger.get_job('job', scope_id=SCOPE)
-    execution = ledger.prepare_execution(session.session_id, 'initializer', 'replan:' + session.session_id,
-        'replan-input', scope_id=SCOPE, owner='owner')
-    result_ref = ledger.artifacts.put(SCOPE, session.run_id, {'status': 'SUCCEEDED'})
+    execution = ledger.prepare_execution(session.session_id, node_kind, f'{node_kind}:{session.invocation_no}',
+        node_kind + '-input', scope_id=SCOPE, owner='owner')
+    result = ExecutionResult(execution_id=execution.execution_id, status='SUCCEEDED', structured_output=output)
+    result_ref = ledger.artifacts.put(SCOPE, session.run_id, result.model_dump(mode='json'))
     for status, fields in (('STARTING', {}), ('RUNNING', {}), ('SUCCEEDED', {'result_ref': result_ref})):
         execution = ledger.update_execution(execution.execution_id, scope_id=SCOPE,
             expected_revision=execution.revision, owner='owner', owner_epoch=job.owner_epoch, status=status, **fields)
     return execution
 
 
-def revised_plan(ledger, session, *, title, task_id='merged'):
+def seal_planner(ledger, session, items):
+    return seal_execution(ledger, session, 'initializer', {'commands': [], 'work_items': items})
+
+
+def revised_plan(ledger, session, items):
     job = ledger.get_job('job', scope_id=SCOPE)
-    item = HarnessWorkItem(harness_task_id=task_id, job_id='job', scope_id=SCOPE, title=title,
-        acceptance_refs=['original'], allowed_files=['src/**'], writable_files=['src/**'])
+    work_items = [HarnessWorkItem(harness_task_id=item['id'], job_id='job', scope_id=SCOPE,
+        **{key: value for key, value in item.items() if key != 'id'}) for item in items]
     plan = TaskPlan(scope_id=SCOPE, job_id='job', session_id=session.session_id, run_id=session.run_id,
-        plan_version=job.plan_version + 1, acceptance_refs=['original'], work_items=[item])
+        plan_version=job.plan_version + 1, acceptance_refs=['original'], work_items=work_items)
     return ledger.artifacts.put(SCOPE, session.run_id, plan.model_dump())
+
+
+def replan_to(ledger, session, items, failure_key='key-1', failure_keys=()):
+    request(ledger, session, replan_evidence(ledger, session, failure_key, failure_keys))
+    seal_planner(ledger, session, items)
+    return install(ledger, revised_plan(ledger, session, items))
+
+
+def next_coder(ledger, job):
+    item = ledger.claim_work_item('job', job.revision, 'owner', scope_id=SCOPE)
+    job = ledger.get_job('job', scope_id=SCOPE)
+    session = ledger.create_session(HarnessSession(session_id='coder-2', job_id='job', scope_id=SCOPE, kind='coder',
+        harness_task_id=item.harness_task_id, run_id='run-coder-2', input_commit=job.accepted_commit),
+        scope_id=SCOPE, expected_revision=job.revision)
+    return ledger.allocate_invocation(session.session_id, scope_id=SCOPE, expected_revision=session.revision)
 
 
 def install(ledger, plan_ref, *, epoch_offset=0, revision=None):
@@ -279,10 +355,10 @@ def test_store_replan_is_fenced_and_installs_once(ledger):
         ledger.claim_work_item('job', job.revision, 'owner', scope_id=SCOPE)
     with pytest.raises(HarnessConflict, match='只读调用'):
         ledger.prepare_execution(session.session_id, 'coder', 'coder:2', 'x', scope_id=SCOPE, owner='owner')
-    plan_ref = revised_plan(ledger, session, title='合并修复')
+    plan_ref = revised_plan(ledger, session, planner_items('合并修复'))
     with pytest.raises(HarnessConflict, match='尚未成功封存'):
         install(ledger, plan_ref)
-    seal_planner(ledger, session)
+    seal_planner(ledger, session, planner_items('合并修复'))
     with pytest.raises(HarnessConflict, match='owner/epoch'):
         install(ledger, plan_ref, epoch_offset=-1)
     stale_revision = ledger.get_job('job', scope_id=SCOPE).revision
@@ -303,9 +379,7 @@ def test_store_replan_is_fenced_and_installs_once(ledger):
 
 def test_store_equivalent_plan_is_loop_and_keeps_version(ledger):
     session = coder(ledger)
-    request(ledger, session, replan_evidence(ledger, session, 'key-1'))
-    seal_planner(ledger, session)
-    job = install(ledger, revised_plan(ledger, session, title='修复', task_id='alias'))
+    job = replan_to(ledger, session, planner_items('修复', 'alias'))
     assert (job.status, job.blocker, job.plan_version) == ('BLOCKED', 'LOOP_DETECTED', 1)
     assert job.planning_loop['cause'] == 'equivalent_plan' and job.planning_loop['failure_refs']
     assert job.pending_replan is None and len(job.plan_history) == 1
@@ -314,18 +388,75 @@ def test_store_equivalent_plan_is_loop_and_keeps_version(ledger):
 
 def test_store_adjacent_versions_with_same_failure_are_loop(ledger):
     session = coder(ledger)
-    request(ledger, session, replan_evidence(ledger, session, 'key-1'))
-    seal_planner(ledger, session)
-    job = install(ledger, revised_plan(ledger, session, title='合并修复'))
-    item = ledger.claim_work_item('job', job.revision, 'owner', scope_id=SCOPE)
-    job = ledger.get_job('job', scope_id=SCOPE)
-    second = ledger.create_session(HarnessSession(session_id='coder-2', job_id='job', scope_id=SCOPE, kind='coder',
-        harness_task_id=item.harness_task_id, run_id='run-coder-2', input_commit=job.accepted_commit),
-        scope_id=SCOPE, expected_revision=job.revision)
-    second = ledger.allocate_invocation(second.session_id, scope_id=SCOPE, expected_revision=second.revision)
+    second = next_coder(ledger, replan_to(ledger, session, planner_items('合并修复')))
     with pytest.raises(HarnessConflict):
         request(ledger, second, replan_evidence(ledger, second, 'key-1'), epoch_offset=-1)
     job = request(ledger, second, replan_evidence(ledger, second, 'key-1'))
     assert (job.status, job.blocker, job.plan_version) == ('BLOCKED', 'LOOP_DETECTED', 2)
     assert job.planning_loop['cause'] == 'adjacent_failure' and job.planning_loop['parent_version'] == 2
     assert job.pending_replan is None
+
+
+def test_store_adjacent_loop_compares_failure_signature_sets(ledger):
+    """V1 先后出现失败 A、B，由 B 触发重规划；V2 再遇 A 也属相邻版本重现同一失败签名。"""
+    session = coder(ledger)
+    job = replan_to(ledger, session, planner_items('合并修复'), failure_key='key-b', failure_keys=['key-a'])
+    second = next_coder(ledger, job)
+    job = request(ledger, second, replan_evidence(ledger, second, 'key-a'))
+    assert (job.blocker, job.planning_loop['cause']) == ('LOOP_DETECTED', 'adjacent_failure')
+
+
+def test_store_install_requires_plan_matching_sealed_planner_output(ledger):
+    session = coder(ledger)
+    request(ledger, session, replan_evidence(ledger, session, 'key-1'))
+    seal_planner(ledger, session, planner_items('合并修复'))
+    with pytest.raises(HarnessConflict, match='封存输出'):
+        install(ledger, revised_plan(ledger, session, planner_items('另一份计划')))
+    assert install(ledger, revised_plan(ledger, session, planner_items('合并修复'))).plan_version == 2
+
+
+def test_store_claim_follows_installed_plan_order(ledger):
+    """新计划复用被替换增量的 ID 时，领取与列举仍按新计划内的顺序，两种 store 一致。"""
+    session = coder(ledger)
+    items = planner_items('合并修复', 'merged') + planner_items('复用旧编号', 'one')
+    job = replan_to(ledger, session, items)
+    assert [item.harness_task_id for item in ledger.list_work_items('job', scope_id=SCOPE)] == ['merged', 'one']
+    assert ledger.claim_work_item('job', job.revision, 'owner', scope_id=SCOPE).harness_task_id == 'merged'
+
+
+CHANGED = ['docs/outside.md']
+
+
+def scope_failure(execution_id):
+    return {'execution_id': execution_id, 'outside_files': CHANGED, 'writable_files': ['src/**'],
+            'changed_files': CHANGED, 'excess_count': 0, 'file_limit': PATCH_FILE_LIMIT, 'failed_checks': []}
+
+
+def scope_feedback(ledger, session, execution, failure):
+    identity = dict(scope_id=SCOPE, job_id='job', session_id=session.session_id, run_id=session.run_id)
+    record = VerificationRecord(**identity, input_commit=session.input_commit, candidate_commit=session.input_commit,
+        source_manifest='', patch_hash=digest(CHANGED), environment_digest='env', test_spec_hash='spec',
+        check_plan_hash='plan', acceptance_refs=['original'], commands=[], passed=False)
+    verification_ref = ledger.artifacts.put(SCOPE, session.run_id, record.model_dump())
+    feedback = HarnessFeedback(**identity, execution_id=execution.execution_id, source_manifest='',
+        verification_ref=verification_ref, summary='越界', reason='scope_violation',
+        failure_ref=ledger.artifacts.put(SCOPE, session.run_id, failure))
+    return ledger.artifacts.put(SCOPE, session.run_id, feedback.model_dump())
+
+
+def allocate(ledger, session, feedback_ref):
+    current = ledger.get_session(session.session_id, scope_id=SCOPE)
+    return ledger.allocate_invocation(session.session_id, scope_id=SCOPE, expected_revision=current.revision,
+                                      feedback_ref=feedback_ref)
+
+
+@pytest.mark.parametrize('forged', ['arbitrary', 'wrong_outside', 'other_execution'])
+def test_store_scope_feedback_requires_bound_violation_evidence(ledger, forged):
+    session = coder(ledger)
+    execution = seal_execution(ledger, session, 'coder', {'summary': '候选'})
+    valid = scope_failure(execution.execution_id)
+    failures = {'arbitrary': {'note': '任意可读工件'}, 'wrong_outside': {**valid, 'outside_files': []},
+                'other_execution': {**valid, 'execution_id': 'sdkexec_other'}}
+    with pytest.raises(HarnessConflict, match='越界证据'):
+        allocate(ledger, session, scope_feedback(ledger, session, execution, failures[forged]))
+    assert allocate(ledger, session, scope_feedback(ledger, session, execution, valid)).invocation_no == 2

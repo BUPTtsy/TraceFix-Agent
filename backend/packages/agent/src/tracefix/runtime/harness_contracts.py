@@ -5,11 +5,14 @@ from typing import Literal
 
 from pydantic import Field, StrictBool, StrictInt, model_validator
 
-from tracefix.runtime.contracts import Contract, digest, new_id
+from tracefix.runtime.contracts import PATCH_FILE_LIMIT, Contract, digest, new_id
 
 
 Lifecycle = Literal['CREATED', 'RUNNING', 'STOPPING', 'STOPPED', 'COMPLETED', 'BLOCKED', 'FAILED']
 ExecutionStatus = Literal['PREPARED', 'STARTING', 'RUNNING', 'SUCCEEDED', 'INTERRUPTING', 'STOPPED', 'FAILED', 'UNKNOWN']
+# 停止时仍为 PREPARED 的执行：宿主先落盘 STARTING 才启动 worker，因此可证明从未有写入者。
+UNSTARTED_RECOVERY = 'unstarted_execution'
+PLAN_ITEM_FIELDS = ('title', 'acceptance_refs', 'depends_on', 'allowed_files', 'writable_files')
 
 
 class HarnessJob(Contract):
@@ -70,6 +73,8 @@ class HarnessWorkItem(Contract):
     lease_epoch: int = 0
     lease_expires_at: float | None = None
     verification_ref: str | None = None
+    # 安装计划时由 store 分配的全局顺序；领取与列举按它排序，Memory/Postgres 一致。
+    plan_order: int = 0
 
     @model_validator(mode='after')
     def validate_scope(self):
@@ -221,6 +226,39 @@ def plan_fingerprint(plan):
                 'depends_on': sorted(hashes[key] for key in set(item.depends_on))})
             pending.pop(item.harness_task_id)
     return digest(sorted(hashes.values()))
+
+
+def planned_items_digest(items):
+    """planner 结构化输出与安装计划的工作项规范化摘要（按 ID 对齐，只比较计划字段，不含状态与租约）。"""
+    entries = []
+    for item in items:
+        identity = item.get('id', item.get('harness_task_id'))
+        entries.append({'id': identity, **{field: item.get(field, '' if field == 'title' else [])
+                                           for field in PLAN_ITEM_FIELDS}})
+    return digest(sorted(entries, key=lambda entry: str(entry['id'])))
+
+
+def revision_failure_keys(entry):
+    """计划版本记录的失败签名集合：触发重规划的签名加该版本内登记的全部失败签名。"""
+    keys = set(entry.get('failure_keys') or [])
+    if entry.get('failure_key'):
+        keys.add(entry['failure_key'])
+    return keys
+
+
+def scope_violation_failure(execution_id, changed_files, writable_files):
+    """越界/超量失败证据：宿主生成与 store 复核共用同一构造，绑定执行、实际改动与工作项授权。"""
+    changed = sorted(set(changed_files))
+    return {'execution_id': execution_id, 'outside_files': sorted(set(changed) - set(writable_files)),
+            'writable_files': list(writable_files), 'changed_files': changed,
+            'excess_count': max(0, len(changed) - PATCH_FILE_LIMIT), 'file_limit': PATCH_FILE_LIMIT,
+            'failed_checks': []}
+
+
+def scope_violation_identity(harness_task_id, failure):
+    """越界签名：增量 + 越界文件集合；纯超量时越界集合为空，改以超量的实际改动集合区分。"""
+    overflow = failure['changed_files'] if failure['excess_count'] else []
+    return {'harness_task_id': harness_task_id, 'outside_files': failure['outside_files'], 'overflow_files': overflow}
 
 
 class SessionHandoff(ArtifactIdentity):
