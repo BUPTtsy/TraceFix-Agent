@@ -14,6 +14,8 @@ ExecutionStatus = Literal['PREPARED', 'STARTING', 'RUNNING', 'SUCCEEDED', 'INTER
 # 停止时仍为 PREPARED 的执行：宿主先落盘 STARTING 才启动 worker，因此可证明从未有写入者。
 UNSTARTED_RECOVERY = 'unstarted_execution'
 PLAN_ITEM_FIELDS = ('title', 'acceptance_refs', 'depends_on', 'allowed_files', 'writable_files')
+# 冻结配置中的写入范围（本地提交授权、可写与受保护路径）。键名不得落入工件凭据脱敏词表，否则落盘即被整体替换。
+FROZEN_WRITE_SCOPE = 'write_scope'
 
 
 class HarnessJob(Contract):

@@ -15,7 +15,8 @@ from tracefix.execution.workspace import Workspace
 from tracefix.runtime.contracts import Contract
 from tracefix.runtime.harness import pending_harness_operations
 from tracefix.runtime.harness_bootstrap import restore_harness_runtime
-from tracefix.runtime.harness_contracts import UNSTARTED_RECOVERY, ExecutionCheckpoint, unstarted_snapshot
+from tracefix.runtime.harness_contracts import (FROZEN_WRITE_SCOPE, UNSTARTED_RECOVERY, ExecutionCheckpoint,
+    unstarted_snapshot)
 from tracefix.service.delivery import approval_view, delivery_record
 from tracefix.storage.artifacts import Artifacts
 from tracefix.storage.harness import HarnessConflict, PostgresHarnessStore
@@ -115,9 +116,12 @@ class HarnessControl:
             state.harness_job_id, scope_id=state.scope_id) if session.kind == 'initializer')
         job = self.authority.get_job(state.harness_job_id, scope_id=state.scope_id)
         frozen = self.artifacts.json(state.scope_id, initializer.run_id, job.config_ref)
-        authorization = frozen['authorization']
-        workspace = Workspace(Path(source['workspace_root']), authorization['allowed_files'],
-            protected_paths=authorization['protected_paths'])
+        write_scope = frozen.get(FROZEN_WRITE_SCOPE)
+        if not isinstance(write_scope, dict):
+            # 旧工件中该项已被落盘脱敏，本就不可用；不回退任何默认授权。
+            raise ValueError(f'冻结配置缺少写入范围 {FROZEN_WRITE_SCOPE}：job={job.job_id} config_ref={job.config_ref}')
+        workspace = Workspace(Path(source['workspace_root']), write_scope['allowed_files'],
+            protected_paths=write_scope['protected_paths'])
         workspace.repository_snapshot = source
         return SimpleNamespace(store=self.store, artifacts=self.artifacts, workspace=workspace,
             put=lambda current, value, **options: self.artifacts.put(current.scope_id, current.run_id,

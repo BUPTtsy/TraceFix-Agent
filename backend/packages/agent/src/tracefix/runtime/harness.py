@@ -17,8 +17,8 @@ from tracefix.execution.harness_revision import (RevisionReceipt, cumulative_dif
 from tracefix.execution.repository import plain_root, run_git
 from tracefix.runtime.continuation import derive_run
 from tracefix.runtime.contracts import Outcome, Phase, RunState, RunStatus, digest, new_id
-from tracefix.runtime.harness_contracts import (UNSTARTED_RECOVERY, HarnessFeedback, HarnessJob, HarnessSession,
-    HarnessWorkItem, InitializationManifest, SessionHandoff, TaskPlan, VerificationCommand,
+from tracefix.runtime.harness_contracts import (FROZEN_WRITE_SCOPE, UNSTARTED_RECOVERY, HarnessFeedback,
+    HarnessJob, HarnessSession, HarnessWorkItem, InitializationManifest, SessionHandoff, TaskPlan, VerificationCommand,
     VerificationRecord, ExecutionCheckpoint, revision_failure_keys, scope_violation_failure,
     scope_violation_identity, unstarted_snapshot)
 from tracefix.storage.artifacts import redact, sanitize
@@ -402,7 +402,7 @@ class HarnessRuntime:
         snapshot = engine.workspace.require_repository_snapshot(engine.source)
         config_ref = engine.put(state, {'kind': 'harness_configuration',
             'config': self.config.model_dump(mode='json'),
-            'authorization': {'local_commit': True, 'allowed_files': engine.workspace.allowed_files,
+            FROZEN_WRITE_SCOPE: {'local_commit': True, 'allowed_files': engine.workspace.allowed_files,
                               'protected_paths': engine.workspace.protected_paths}}, name='任务冻结配置')
         job = self.store.create_job(HarnessJob(scope_id=state.scope_id,
             repo_id=engine.scopes.projects[state.scope_id].repo_id,

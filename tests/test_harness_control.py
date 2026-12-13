@@ -275,3 +275,24 @@ def test_postgres_pending_keeps_scope_history_and_wildcard(postgres_harness_pair
     control.store.begin(other, 'global', {'tool': 'global'}, owner='global', resources=['global:write'])
     control.store.conn.execute("UPDATE operations SET resources='[\"*\"]'::jsonb WHERE id='global'")
     assert set(control.pending(current)) == {'history', 'global'}
+
+
+async def test_control_engine_rebuilds_write_scope_from_real_frozen_config(tmp_path):
+    """冻结配置经真实工件写入（含落盘脱敏）后，控制面仍能按冻结写入范围重建 engine 视图。"""
+    from test_harness_graph import create_harness_engine
+
+    engine, state, harness, _executor = await create_harness_engine(tmp_path)
+    control = HarnessControl(engine.store, engine.artifacts, tmp_path, authority=harness.store)
+    rebuilt = control.engine(engine.store.load(state.run_id, state.scope_id))
+    assert rebuilt.workspace.allowed_files == engine.workspace.allowed_files
+    assert rebuilt.workspace.protected_paths == engine.workspace.protected_paths
+    assert rebuilt.workspace.root == engine.workspace.root
+
+
+def test_control_engine_rejects_frozen_config_without_write_scope(control, monkeypatch):
+    """旧冻结配置的写入范围已被脱敏不可用：缺少写入范围时带 Job ID 明确报错，不回退默认授权。"""
+    _engine, state, _config = configured_runtime(control, monkeypatch)
+    state = state.model_copy(update={'run_id': 'run-init', 'repo_snapshot_ref': control.artifacts.put(
+        'scope', 'run-init', {'workspace_root': str(control.root / 'repo')})})
+    with pytest.raises(ValueError, match='job=job'):
+        control.engine(state)

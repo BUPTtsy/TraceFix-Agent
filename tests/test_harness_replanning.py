@@ -303,9 +303,6 @@ async def control_resume(engine, state, harness, patch):
     patch.setattr(harness_control, 'restore_harness_runtime', restore_local)
     control = harness_control.HarnessControl(engine.store, engine.artifacts, harness.root.parent,
                                              authority=harness.store)
-    # HarnessControl.engine 读取冻结配置中的 authorization，但该键在工件写入时被脱敏（既有缺陷，另行跟进）；
-    # 这里以本测试的真实 engine 代替控制面重建的 engine 视图，其余 stop/inspect/resume 均走真实控制面代码。
-    patch.setattr(control, 'engine', lambda _state: engine)
     identity = harness_control.ControlIdentity(task_id='console-task', scope_id=state.scope_id)
     view = await control.dispatch(harness_control.ControlRequest(operation='stop', fields=identity))
     assert (view['control_status'], view['can_resume'], view['resume_blockers']) == ('STOPPED', True, [])
