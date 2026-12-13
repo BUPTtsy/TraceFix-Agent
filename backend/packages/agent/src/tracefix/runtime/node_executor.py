@@ -74,15 +74,29 @@ def unknown_operation(engine, state, error):
     return engine.output(state, 'paused')
 
 
+def replan_interrupted(job, state, node, error):
+    """重规划进行中（已登记意图待安装，或已安装待领取）的进程/基础设施中断：保持 RUNNING 并暂停，
+    以便 confirm_stopped / claim_resume 恢复；权限越界与状态冲突（ValueError）仍按节点失败阻断。"""
+    if job.status != 'RUNNING':
+        return False
+    if not isinstance(error, (OSError, RuntimeError)) or isinstance(error, PermissionError):
+        return False
+    latest = job.plan_history[-1] if job.plan_history else {}
+    installed_for_session = (node == 'harness_initialize' and bool(latest.get('parent_version'))
+                             and latest.get('session_id') == state.harness_session_id)
+    return bool(job.pending_replan) or installed_for_session
+
+
 def harness_failure(engine, state, node, error):
     job = engine.harness.job(state)
-    if job.status == 'RUNNING':
+    interrupted_plan = replan_interrupted(job, state, node, error)
+    if job.status == 'RUNNING' and not interrupted_plan:
         engine.harness.store.block_job(job.job_id, 'HARNESS_NODE_FAILED',
             scope_id=state.scope_id, expected_revision=job.revision)
     current = engine.store.load(state.run_id, state.scope_id)
     if str(current.run_status) in TERMINAL_STATUSES:
         return engine.output(current, 'end')
-    status = (RunStatus.PAUSED if engine.harness.job(state).status in
+    status = (RunStatus.PAUSED if interrupted_plan or engine.harness.job(state).status in
               {'STOPPING', 'STOPPED', 'BLOCKED'} else RunStatus.FAILED)
     current = engine.changed(current, run_status=status,
         error=sanitize(error_message(error))[:1500],

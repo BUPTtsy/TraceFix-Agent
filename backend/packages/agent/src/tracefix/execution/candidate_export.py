@@ -13,13 +13,19 @@ from pathlib import Path
 from tracefix.execution.platforms import is_link, is_windows, safe_relative
 from tracefix.execution.repository import file_manifest, plain_root, repository_binding, run_git
 from tracefix.execution.workspace import Workspace, git, is_frozen_path
-from tracefix.runtime.contracts import FileEdit, PatchProposal, digest
+from tracefix.runtime.contracts import PATCH_FILE_LIMIT, FileEdit, PatchProposal, digest
 
 
 class SDKCandidateRejected(PermissionError):
     def __init__(self, reason: str, path: str = ''):
         self.reason, self.path = reason, path
         super().__init__(f'{reason}: {path}' if path else reason)
+
+
+class CandidateScopeViolation(SDKCandidateRejected):
+    def __init__(self, paths):
+        self.paths = sorted(set(paths))
+        super().__init__('候选超出增量文件范围或文件数上限')
 
 
 @dataclass(frozen=True)
@@ -157,6 +163,32 @@ class SDKWorkspace:
         loaded.check_input()
         return loaded
 
+    def clean_execution(self, execution_id: str):
+        safe_relative(execution_id)
+        self.check_input()
+        target = self.execution_dir.parent / execution_id
+        target.mkdir()
+        for name in ('sdk-config', 'transcript', 'control', 'state'):
+            (target / name).mkdir()
+        source = target / 'source'
+        source.mkdir()
+        for relative, entry in self.input_snapshot.entries.items():
+            if entry['kind'] != 'file':
+                continue
+            destination = source / relative
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            destination.write_bytes((self.baseline / relative).read_bytes())
+            destination.chmod(stat.S_IMODE((self.baseline / relative).stat().st_mode))
+        if _snapshot(source) != self.input_snapshot:
+            raise SDKCandidateRejected('重新调用的源码与冻结输入不一致')
+        metadata = {'input_snapshot': self.input_snapshot.model_dump(), 'authority_snapshot': self.authority_snapshot,
+                    'allowed_files': self.allowed_files, 'protected_paths': self.protected_paths,
+                    'exclusions': list(self.exclusions), 'session_root': str(target.parent),
+                    'baseline_root': str(self.baseline)}
+        (target / 'input_manifest.json').write_text(json.dumps(metadata, ensure_ascii=False), encoding='utf-8')
+        return SDKWorkspace(target, source, self.baseline, self.input_snapshot, deepcopy(self.authority_snapshot),
+                            self.allowed_files, self.protected_paths, self.exclusions, target / 'sdk-config')
+
     def fork_execution(self, execution_id: str):
         safe_relative(execution_id)
         # 新 invocation 与首个 execution 平级（create 固定 <execution>/source 布局），目录深度不随反馈轮次增长；
@@ -210,6 +242,33 @@ class SDKWorkspace:
                 raise SDKCandidateRejected('Linux 副本新增可执行文件', relative)
 
 
+def _export_edit(sdk_workspace, relative, current, old, secrets):
+    data = (sdk_workspace.source / relative).read_bytes()
+    if digest(data) != current['digest']:
+        raise SDKCandidateRejected('导出期间候选变化', relative)
+    if b'\0' in data:
+        raise SDKCandidateRejected('不允许二进制内容', relative)
+    try:
+        text = data.decode('utf-8')
+    except UnicodeDecodeError as error:
+        raise SDKCandidateRejected('只允许 UTF-8 普通文本', relative) from error
+    if any(secret in text for secret in secrets):
+        # 异常信息只含路径，不得回显凭据值。
+        raise SDKCandidateRejected('候选包含受保护凭据', relative)
+    if not text.strip():
+        raise SDKCandidateRejected('现有补丁契约不允许空内容', relative)
+    if old:
+        original = (sdk_workspace.baseline / relative).read_bytes()
+        try:
+            original.decode('utf-8')
+        except UnicodeDecodeError as error:
+            raise SDKCandidateRejected('不允许修改二进制输入', relative) from error
+        if b'\0' in original:
+            raise SDKCandidateRejected('不允许修改二进制输入', relative)
+    return FileEdit(path=relative, before_hash=old['digest'] if old else digest(b''),
+                    content=text, operation='modify' if old else 'create')
+
+
 def export_candidate(sdk_workspace: SDKWorkspace, authority: Workspace, *, summary: str,
                      evidence_refs: list[str], rule_refs=(), forbidden_values=()) -> PatchProposal:
     # 凭据兜底：过短的值误报率高且无保护意义，直接忽略。
@@ -247,32 +306,11 @@ def export_candidate(sdk_workspace: SDKWorkspace, authority: Workspace, *, summa
         if any(fnmatchcase(relative, pattern) for pattern in sdk_workspace.exclusions):
             continue
         authority.path(relative, write=True)
-        data = (sdk_workspace.source / relative).read_bytes()
-        if digest(data) != current['digest']:
-            raise SDKCandidateRejected('导出期间候选变化', relative)
-        if b'\0' in data:
-            raise SDKCandidateRejected('不允许二进制内容', relative)
-        try:
-            text = data.decode('utf-8')
-        except UnicodeDecodeError as error:
-            raise SDKCandidateRejected('只允许 UTF-8 普通文本', relative) from error
-        if any(secret in text for secret in secrets):
-            # 异常信息只含路径，不得回显凭据值。
-            raise SDKCandidateRejected('候选包含受保护凭据', relative)
-        if not text.strip():
-            raise SDKCandidateRejected('现有补丁契约不允许空内容', relative)
-        if old:
-            original = (sdk_workspace.baseline / relative).read_bytes()
-            try:
-                original.decode('utf-8')
-            except UnicodeDecodeError as error:
-                raise SDKCandidateRejected('不允许修改二进制输入', relative) from error
-            if b'\0' in original:
-                raise SDKCandidateRejected('不允许修改二进制输入', relative)
-        edits.append(FileEdit(path=relative, before_hash=old['digest'] if old else digest(b''),
-                              content=text, operation='modify' if old else 'create'))
+        edits.append(_export_edit(sdk_workspace, relative, current, old, secrets))
     if _snapshot(sdk_workspace.source) != after:
         raise SDKCandidateRejected('导出期间完整源码发生变化')
+    if len(edits) > PATCH_FILE_LIMIT:
+        raise CandidateScopeViolation(edit.path for edit in edits)
     return PatchProposal(summary=summary, evidence_refs=evidence_refs, rule_refs=list(rule_refs), edits=edits)
 
 

@@ -4,12 +4,13 @@ import copy
 import threading
 import time
 from contextlib import contextmanager
+from datetime import datetime, timezone
 
 from tracefix.runtime.contracts import new_id
 from tracefix.runtime.harness_contracts import (
     ExecutionAttempt, ExecutionCheckpoint, HarnessEvent, HarnessFeedback, HarnessJob, HarnessSession,
     HarnessWorkItem, InitializationManifest, SdkExecution, SessionHandoff,
-    TaskPlan, VerificationRecord, VerificationEvidence,
+    TaskPlan, VerificationRecord, VerificationEvidence, plan_fingerprint,
 )
 
 
@@ -117,10 +118,15 @@ class MemoryHarnessStore:
     def _list(self, name, job_id, scope_id):
         with self._atomic(job_id, scope_id):
             self._job(job_id, scope_id)
-            return [record.model_copy(deep=True) for record in getattr(self, name).values() if record.job_id == job_id]
+            records = [record.model_copy(deep=True) for record in getattr(self, name).values() if record.job_id == job_id]
+            if name == 'sessions':
+                records.sort(key=lambda session: session.owner_epoch)
+            elif name == 'executions':
+                records.sort(key=lambda execution: (execution.owner_epoch, execution.invocation_no))
+            return records
 
     def list_work_items(self, job_id, *, scope_id):
-        return self._list('items', job_id, scope_id)
+        return [item for item in self._list('items', job_id, scope_id) if item.status != 'BLOCKED']
 
     def list_sessions(self, job_id, *, scope_id):
         return self._list('sessions', job_id, scope_id)
@@ -215,7 +221,7 @@ class MemoryHarnessStore:
             session = self._record(self.sessions, session_id, scope_id)
             if session.job_id != job_id or session.status != 'COMPLETED' or job.stop_request_id:
                 raise HarnessConflict('最终验收 Session 无效')
-            items = [item for item in self.items.values() if item.job_id == job_id]
+            items = [item for item in self.items.values() if item.job_id == job_id and item.status != 'BLOCKED']
             if not items or any(item.status != 'VERIFIED' for item in items):
                 raise HarnessConflict('仍有未通过增量')
             verification = self._artifact(VerificationRecord, session, verification_ref)
@@ -244,34 +250,144 @@ class MemoryHarnessStore:
             self._event(job, 'harness.final.acceptance', {'verification_ref': verification_ref, 'passed': passed})
             return job.model_copy(deep=True)
 
-    def install_plan(self, job_id, plan_ref, *, scope_id, expected_revision):
+    def request_replan(self, session_id, evidence, *, scope_id, expected_revision, owner, owner_epoch):
+        current = self.get_session(session_id, scope_id=scope_id)
+        with self._atomic(current.job_id, scope_id):
+            session, job = self.sessions[session_id], self.jobs[current.job_id]
+            self._require_plan_owner(job, session, owner, owner_epoch)
+            self._cas(job, expected_revision)
+            context = f'job={job.job_id} session={session_id} plan_version={job.plan_version}'
+            if job.pending_replan or not job.plan_ref or session.kind != 'coder':
+                raise HarnessConflict('当前会话不能重复申请重规划：' + context)
+            item = self.items[session.harness_task_id]
+            if item.status not in {'LEASED', 'CANDIDATE'} or (item.lease_owner, item.lease_epoch) != (owner, owner_epoch):
+                raise HarnessConflict('重规划必须持有当前工作项租约：' + context)
+            if any(entry.session_id == session_id and entry.status not in {'SUCCEEDED', 'FAILED'}
+                   for entry in self.executions.values()):
+                raise HarnessConflict('执行者尚未封存，不能重规划：' + context)
+            for reference in evidence['failure_refs']:
+                self.artifacts.read(scope_id, session.run_id, reference)
+            if not job.plan_history:
+                job.plan_history.append(self._initial_plan_entry(job))
+            intent = {**evidence, 'run_id': session.run_id, 'session_id': session_id,
+                      'failed_increment_id': session.harness_task_id, 'parent_version': job.plan_version,
+                      'input_commit': job.accepted_commit}
+            if job.plan_history[-1].get('failure_key') == intent['failure_key']:
+                return self._planning_loop(job, intent, 'adjacent_failure')
+            session.invocation_no += 1
+            session.feedback_ref = None
+            session.revision += 1
+            job.pending_replan = intent
+            job.revision += 1
+            self._event(job, 'harness.plan.requested', intent)
+            return job.model_copy(deep=True)
+
+    def _initial_plan_entry(self, job):
+        """G5 之前安装的计划没有版本历史：按已完成的初始化会话补录初始版本。"""
+        initial = next((entry for entry in self.sessions.values() if entry.job_id == job.job_id
+                        and entry.kind == 'initializer' and entry.status == 'COMPLETED'), None)
+        if initial is None:
+            raise HarnessConflict(f'Job {job.job_id} 缺少已完成的初始化会话，无法补录计划版本 {job.plan_version}')
+        return self._plan_entry(self._artifact(TaskPlan, initial, job.plan_ref), job.plan_ref, {})
+
+    @staticmethod
+    def _require_plan_owner(job, session, owner, owner_epoch):
+        context = f'job={job.job_id} session={session.session_id} plan_version={job.plan_version}'
+        if (not owner or (job.owner, job.owner_epoch) != (owner, owner_epoch)
+                or (session.owner, session.owner_epoch) != (owner, owner_epoch)):
+            raise HarnessConflict(f'重规划 owner/epoch 已失效：{context} owner_epoch={owner_epoch}')
+        if (job.status != 'RUNNING' or job.stop_request_id or session.status != 'RUNNING'
+                or session.job_id != job.job_id or session.input_commit != job.accepted_commit):
+            raise HarnessConflict(f'重规划会话状态或输入基准无效：{context} job_status={job.status}')
+
+    def _plan_entry(self, plan, plan_ref, intent):
+        return {**intent, 'version': plan.plan_version, 'parent_version': intent.get('parent_version'),
+                'reason': intent.get('reason', 'initial'), 'failure_refs': intent.get('failure_refs', []),
+                'created_at': datetime.fromtimestamp(self.clock(), timezone.utc).isoformat(),
+                'session_id': plan.session_id, 'run_id': plan.run_id, 'plan_ref': plan_ref,
+                'plan_hash': plan_fingerprint(plan)}
+
+    def _planning_loop(self, job, evidence, cause):
+        job.planning_loop = {**evidence, 'cause': cause}
+        job.pending_replan = None
+        job.status, job.blocker = 'BLOCKED', 'LOOP_DETECTED'
+        job.revision += 1
+        self._event(job, 'harness.blocked', {'blocker': job.blocker, 'cause': cause})
+        return job.model_copy(deep=True)
+
+    def install_plan(self, job_id, plan_ref, *, scope_id, expected_revision, owner=None, owner_epoch=None):
         with self._atomic(job_id, scope_id):
             job = self._job(job_id, scope_id)
+            intent = job.pending_replan or {}
+            if job.plan_ref and not intent:
+                if (job.plan_ref == plan_ref and owner and (job.owner, job.owner_epoch) == (owner, owner_epoch)
+                        and job.status == 'RUNNING' and not job.stop_request_id):
+                    return job.model_copy(deep=True)
+                raise HarnessConflict(f'计划已冻结，缺少重规划意图：job={job_id} plan_version={job.plan_version}')
             self._cas(job, expected_revision)
-            initializer = next((session for session in self.sessions.values()
-                if session.job_id == job_id and session.kind == 'initializer'), None)
-            if initializer is None or not job.initialization_ref or job.plan_ref:
-                raise HarnessConflict('初始化未完成或计划已冻结')
-            plan = self._artifact(TaskPlan, initializer, plan_ref)
-            if set(plan.acceptance_refs) != set(job.acceptance_refs) or plan.plan_version != job.plan_version + 1:
-                raise HarnessConflict('计划削弱冻结验收项或版本无效')
-            for item in plan.work_items:
-                if item.status not in {'PENDING', 'READY'} or item.lease_owner or item.revision:
-                    raise HarnessConflict('计划不能自报领取或完成状态')
-                if item.harness_task_id in self.items:
-                    raise HarnessConflict('工作项 ID 已存在')
-                self.items[item.harness_task_id] = item.model_copy(update={
-                    'status': 'PENDING' if item.depends_on else 'READY'}, deep=True)
+            if not job.initialization_ref or job.status != 'RUNNING' or job.stop_request_id:
+                raise HarnessConflict(f'初始化未完成或 Job 不可安装计划：job={job_id} status={job.status}')
+            if intent:
+                session = self._record(self.sessions, intent['session_id'], scope_id)
+                self._require_plan_owner(job, session, owner, owner_epoch)
+                self._require_planner_result(job, session, intent)
+            else:
+                session = next((entry for entry in self.sessions.values() if entry.job_id == job_id
+                                and entry.kind == 'initializer' and entry.status == 'COMPLETED'), None)
+                if session is None:
+                    raise HarnessConflict(f'计划缺少已完成的初始化会话：job={job_id}')
+            plan = self._artifact(TaskPlan, session, plan_ref)
+            if plan.plan_version != job.plan_version + 1:
+                raise HarnessConflict(f'计划版本无效：job={job_id} 当前={job.plan_version} 提交={plan.plan_version}')
+            entry = self._plan_entry(plan, plan_ref, intent)
+            if any(old['plan_hash'] == entry['plan_hash'] for old in job.plan_history):
+                return self._planning_loop(job, entry, 'equivalent_plan')
+            self._replace_remaining(job, plan)
+            if intent:
+                session.status = 'FAILED'
+                session.revision += 1
             job.plan_ref, job.plan_version = plan_ref, plan.plan_version
+            job.plan_history.append(entry)
+            job.pending_replan = None
             job.revision += 1
-            self._event(job, 'harness.plan.installed', {'plan_ref': plan_ref})
+            self._event(job, 'harness.plan.revised' if intent else 'harness.plan.installed', entry)
             return job.model_copy(deep=True)
+
+    def _require_planner_result(self, job, session, intent):
+        context = f'job={job.job_id} session={session.session_id} plan_version={job.plan_version}'
+        if intent['parent_version'] != job.plan_version or intent['input_commit'] != job.accepted_commit:
+            raise HarnessConflict(f'重规划意图与当前版本不一致：{context} parent_version={intent["parent_version"]}')
+        if not any(entry.session_id == session.session_id and entry.invocation_no == session.invocation_no
+                   and entry.node_kind == 'initializer' and entry.status == 'SUCCEEDED' and entry.result_ref
+                   for entry in self.executions.values()):
+            raise HarnessConflict('只读重规划调用尚未成功封存：' + context)
+
+    def _replace_remaining(self, job, plan):
+        remaining = [item for item in self.items.values() if item.job_id == job.job_id
+                     and item.status not in {'VERIFIED', 'BLOCKED'}]
+        required = {ref for item in remaining for ref in item.acceptance_refs} if job.plan_ref else set(job.acceptance_refs)
+        context = f'job={job.job_id} plan_version={plan.plan_version}'
+        if not required <= set(plan.acceptance_refs) <= set(job.acceptance_refs):
+            raise HarnessConflict('计划削弱冻结验收项：' + context)
+        for item in remaining:
+            item.status, item.lease_owner, item.lease_expires_at = 'BLOCKED', None, None
+            item.revision += 1
+        for item in plan.work_items:
+            if (item.status not in {'PENDING', 'READY'} or item.lease_owner or item.revision
+                    or item.lease_epoch or item.verification_ref or item.lease_expires_at is not None):
+                raise HarnessConflict(f'计划不能自报领取或完成状态：{context} item={item.harness_task_id}')
+            existing = self.items.get(item.harness_task_id)
+            if existing and (existing.job_id != job.job_id or existing.status != 'BLOCKED'):
+                raise HarnessConflict(f'计划不能覆盖已接纳或其他 Job 的工作项：{context} item={item.harness_task_id}')
+            self.items[item.harness_task_id] = item.model_copy(update={
+                'revision': existing.revision + 1 if existing else 0,
+                'status': 'PENDING' if item.depends_on else 'READY'}, deep=True)
 
     def claim_work_item(self, job_id, expected_revision, owner, *, scope_id, lease_seconds=60):
         with self._atomic(job_id, scope_id):
             job = self._job(job_id, scope_id)
             self._cas(job, expected_revision)
-            if not owner or job.status != 'RUNNING' or job.stop_request_id or not job.plan_ref:
+            if not owner or job.status != 'RUNNING' or job.stop_request_id or not job.plan_ref or job.pending_replan:
                 raise HarnessConflict('Job 无法领取任务')
             items = [item for item in self.items.values() if item.job_id == job_id]
             if any(item.status in {'LEASED', 'CANDIDATE'} for item in items) or any(
@@ -294,7 +410,7 @@ class MemoryHarnessStore:
         with self._atomic(current.job_id, scope_id):
             session, job = self.sessions[session_id], self.jobs[current.job_id]
             self._cas(session, expected_revision)
-            if session.status != 'RUNNING' or job.stop_request_id:
+            if session.status != 'RUNNING' or job.stop_request_id or job.pending_replan:
                 raise HarnessConflict('Session 无法登记调用')
             if session.invocation_no:
                 if not feedback_ref:
@@ -304,7 +420,14 @@ class MemoryHarnessStore:
                 verification = self._artifact(VerificationRecord, session, feedback.verification_ref)
                 if execution.session_id != session_id or execution.invocation_no != session.invocation_no or execution.status not in {'SUCCEEDED', 'FAILED'}:
                     raise HarnessConflict('反馈不属于上一成功执行')
-                if verification.passed or verification.source_manifest != feedback.source_manifest or feedback.source_manifest != session.source_manifest:
+                if verification.passed or verification.source_manifest != feedback.source_manifest:
+                    raise HarnessConflict('反馈不属于当前失败候选')
+                if feedback.reason == 'scope_violation':
+                    if (not feedback.failure_ref or verification.commands or feedback.candidate_commit is not None
+                            or verification.input_commit != session.input_commit or execution.node_kind != 'coder'):
+                        raise HarnessConflict('范围拒绝不得绑定已验证候选')
+                    self.artifacts.read(scope_id, session.run_id, feedback.failure_ref)
+                elif feedback.source_manifest != session.source_manifest:
                     raise HarnessConflict('反馈不属于当前失败候选')
                 if feedback.candidate_commit is not None and feedback.candidate_commit != verification.candidate_commit:
                     raise HarnessConflict('反馈候选提交不一致')
@@ -328,6 +451,8 @@ class MemoryHarnessStore:
                 raise HarnessConflict('必须先持久化调用号且 Job 允许启动')
             if owner is not None and session.owner not in {None, owner}:
                 raise PermissionError('执行 owner 不匹配')
+            if job.pending_replan and (node_kind != 'initializer' or job.pending_replan['session_id'] != session_id):
+                raise HarnessConflict('等待重规划期间仅允许当前会话发起只读调用')
             if any(execution.session_id == session_id and execution.invocation_no == session.invocation_no
                    for execution in self.executions.values()):
                 raise HarnessConflict('调用号已经绑定其他逻辑执行')
@@ -378,7 +503,7 @@ class MemoryHarnessStore:
             self._cas(session, expected_revision)
             if session.owner != owner or session.owner_epoch != owner_epoch or job.owner_epoch != owner_epoch:
                 raise PermissionError('候选 owner/epoch 不匹配')
-            if session.kind != 'coder' or session.status != 'RUNNING' or job.stop_request_id:
+            if session.kind != 'coder' or session.status != 'RUNNING' or job.stop_request_id or job.pending_replan:
                 raise HarnessConflict('当前状态无法绑定候选')
             if any(execution.session_id == session_id and execution.status not in {'SUCCEEDED', 'FAILED'}
                    for execution in self.executions.values()):
@@ -457,6 +582,35 @@ class MemoryHarnessStore:
             self._event(job, 'sdk.execution.stopped', {'execution_id': execution.execution_id})
             return job.model_copy(deep=True)
 
+    def _resume_status(self, job, session, execution, inspection):
+        boundary = inspection.recovery_reason or ''
+        if boundary.startswith('node_boundary:'):
+            _prefix, execution_status, session_status = boundary.split(':', 2)
+            revised = session_status == 'FAILED' and job.plan_history and (
+                job.plan_history[-1]['session_id'] == session.session_id and execution.node_kind == 'initializer')
+            if execution_status not in {'SUCCEEDED', 'FAILED'} or not (
+                    session_status in {'RUNNING', 'COMPLETED'} or revised):
+                raise HarnessConflict('节点边界恢复状态无效')
+        else:
+            execution_status, session_status = 'STARTING', 'RUNNING'
+        missing_session = not inspection.sdk_session_id
+        if inspection.transcript_ref:
+            try:
+                self.artifacts.read(job.scope_id, session.run_id, inspection.transcript_ref)
+            except (OSError, ValueError):
+                missing_session = True
+        elif execution_status == 'STARTING':
+            missing_session = True
+        if missing_session and execution_status == 'STARTING':
+            execution.attempt_history.append(ExecutionAttempt(attempt_no=execution.attempt_no,
+                owner_epoch=execution.owner_epoch, reason='SDK session 或 transcript 缺失，显式重建',
+                sdk_session_id=execution.sdk_session_id, checkpoint_ref=execution.checkpoint_ref))
+            execution.attempt_no += 1
+            execution.sdk_session_id = None
+        elif execution_status == 'STARTING':
+            execution.sdk_session_id = inspection.sdk_session_id
+        return execution_status, session_status
+
     def claim_resume(self, job_id, expected_revision, owner, *, scope_id, inspection_ref):
         with self._atomic(job_id, scope_id):
             job = self._job(job_id, scope_id)
@@ -475,29 +629,7 @@ class MemoryHarnessStore:
             if inspection_ref != execution.checkpoint_ref:
                 raise HarnessConflict('恢复必须使用当前停止 checkpoint')
             self.artifacts.read(scope_id, session.run_id, inspection.workspace_snapshot_ref)
-            boundary = inspection.recovery_reason or ''
-            if boundary.startswith('node_boundary:'):
-                _prefix, execution_status, session_status = boundary.split(':', 2)
-                if execution_status not in {'SUCCEEDED', 'FAILED'} or session_status not in {'RUNNING', 'COMPLETED'}:
-                    raise HarnessConflict('节点边界恢复状态无效')
-            else:
-                execution_status, session_status = 'STARTING', 'RUNNING'
-            missing_session = not inspection.sdk_session_id
-            if inspection.transcript_ref:
-                try:
-                    self.artifacts.read(scope_id, session.run_id, inspection.transcript_ref)
-                except (OSError, ValueError):
-                    missing_session = True
-            elif execution_status == 'STARTING':
-                missing_session = True
-            if missing_session and execution_status == 'STARTING':
-                execution.attempt_history.append(ExecutionAttempt(attempt_no=execution.attempt_no,
-                    owner_epoch=execution.owner_epoch, reason='SDK session 或 transcript 缺失，显式重建',
-                    sdk_session_id=execution.sdk_session_id, checkpoint_ref=execution.checkpoint_ref))
-                execution.attempt_no += 1
-                execution.sdk_session_id = None
-            elif execution_status == 'STARTING':
-                execution.sdk_session_id = inspection.sdk_session_id
+            execution_status, session_status = self._resume_status(job, session, execution, inspection)
             job.owner_epoch, job.owner, job.status = job.owner_epoch + 1, owner, 'RUNNING'
             job.stop_request_id, job.revision = None, job.revision + 1
             session.owner, session.owner_epoch, session.status = owner, job.owner_epoch, session_status
@@ -508,7 +640,7 @@ class MemoryHarnessStore:
             if execution_status == 'STARTING':
                 execution.result_ref = None
             execution.revision += 1
-            if session.harness_task_id:
+            if session.harness_task_id and session_status == 'RUNNING':
                 item = self.items[session.harness_task_id]
                 item.lease_owner, item.lease_epoch = owner, job.owner_epoch
                 item.revision += 1
@@ -526,7 +658,8 @@ class MemoryHarnessStore:
             self._cas(session, expected_revision)
             if (session.owner, session.owner_epoch) != (owner, owner_epoch) or owner_epoch != job.owner_epoch:
                 raise PermissionError('接纳 owner/epoch 不匹配')
-            if not job.local_commit_authorized or job.stop_request_id or session.status != 'RUNNING' or session.kind != 'coder':
+            if (not job.local_commit_authorized or job.stop_request_id or job.pending_replan
+                    or session.status != 'RUNNING' or session.kind != 'coder'):
                 raise HarnessConflict('缺少本地提交授权或状态不可接纳')
             item = self.items[session.harness_task_id]
             if item.status != 'CANDIDATE' or item.lease_owner != owner or item.lease_epoch != owner_epoch:

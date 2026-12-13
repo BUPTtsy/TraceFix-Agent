@@ -9,7 +9,7 @@
 一旦业务代码修复了该问题（例如按工作项筛选验收、或中间增量只要求不回归），这些断言会失败，届时应改写本文件。
 
 G3/G4 之后：同一 patch_hash 只完整验证一次，此后重复候选直接回放缓存失败结果；correct_strategy 纠偏后
-开启新的 SDK invocation；最终由既有循环检测以 LOOP_DETECTED 收尾，Job 以 INCREMENT_NOT_VERIFIED 阻断。
+开启新的 SDK invocation；纠偏失败后只读重规划返回等价计划，以 LOOP_DETECTED 收尾。
 重新规划（G5）之前，增量二仍不会被领取。
 """
 import asyncio
@@ -110,8 +110,7 @@ async def test_复现_中间增量因全量TestSpec原问题断言失败而卡�
        不再跑 static/unit/build/health/original；
     3. 重复回放使状态指纹重复，触发唯一一次 correct_strategy；纠偏后发起新的 SDK invocation（不复用冻结调用），
        prompt 带 failed_candidates 与 loop_warning；
-    4. 新调用仍提交同一方案，再次回放后由循环检测终止：Run 为 LOOP_DETECTED，Job BLOCKED=INCREMENT_NOT_VERIFIED，
-       增量二仍为 PENDING（是否重新规划留给 G5）。
+    4. 再次回放后交回只读规划，等价计划触发 LOOP_DETECTED，增量二仍为 PENDING。
     """
     engine, state, harness, executor = await create_engine(tmp_path)
     started = time.monotonic()
@@ -141,8 +140,9 @@ async def test_复现_中间增量因全量TestSpec原问题断言失败而卡�
     assert len(coder_sessions) == 1 and coder_sessions[0].harness_task_id == 'increment-one'
     assert not any(session.harness_task_id == 'increment-two' for session in sessions)
 
-    # 2. Job 阻断原因是增量未验证，而不是 patch 重放的节点失败。
-    assert job.status == 'BLOCKED' and job.blocker == 'INCREMENT_NOT_VERIFIED'
+    assert job.status == 'BLOCKED' and job.blocker == 'LOOP_DETECTED'
+    assert job.planning_loop['cause'] == 'equivalent_plan' and job.plan_version == 1
+    assert len([request for request in executor.requests if request.role == 'initializer']) == 2
     assert job.accepted_commit == job.origin_base_commit and job.final_verification_ref is None
     run = engine.store.load(coder_sessions[0].run_id, state.scope_id)
     assert run.outcome.value == 'LOOP_DETECTED'

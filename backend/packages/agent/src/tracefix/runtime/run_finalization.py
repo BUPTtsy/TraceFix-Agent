@@ -9,10 +9,22 @@ from tracefix.storage.presentation import label, readable, report_page
 from tracefix.storage.reporting import collect_issues, collect_report_images, with_check_report
 
 
+REPLAN_OUTCOMES = {Outcome.LOOP_DETECTED, Outcome.INCONCLUSIVE, Outcome.REPAIR_EXHAUSTED}
+
+
+def unverified_after_correction(state):
+    """Harness 增量经 correct_strategy 纠偏后仍未验证通过（非用户取消、非被接替），交回只读重规划。"""
+    corrected = any(entry.get('action') == 'correct_strategy' for entry in state.recovery_episodes)
+    return (bool(state.harness_task_id) and state.outcome in REPLAN_OUTCOMES and corrected
+            and state.error != '用户已取消' and not state.superseded_by_run_id)
+
+
 async def finalize_run(engine, state, *, accept_increment=False):
     if state.harness_job_id:
         engine.harness._check(engine, state)
     state = ensure_outcome(engine, state)
+    if unverified_after_correction(state):
+        return engine.harness.replan_unverified(engine, state)
     candidate = export_diff(engine, state)
     state, verified = await validate_candidate(engine, state, candidate)
     state, verified, repair_commit = await commit_candidate(

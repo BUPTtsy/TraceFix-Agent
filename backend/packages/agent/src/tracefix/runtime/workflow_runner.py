@@ -41,7 +41,12 @@ def workflow_input(engine, state, resume):
         return Command(resume=resume)
     if state.harness_job_id:
         job = engine.harness.job(state)
-        if job.status == 'COMPLETED' or (job.status == 'BLOCKED' and
+        if job.status == 'RUNNING' and job.pending_replan:
+            current = engine.store.load(job.pending_replan['run_id'], state.scope_id)
+            if current.harness_stage != 'initialize':
+                current = engine.changed(current, phase=Phase.FINALIZE, harness_stage='initialize', pending_action=None)
+            return {**engine.output(current, 'harness_initialize'), 'workflow_version': WORKFLOW_VERSION}
+        if job.planning_loop or job.status == 'COMPLETED' or (job.status == 'BLOCKED' and
                 job.blocker in {'FINAL_ACCEPTANCE_FAILED', 'TARGET_BASE_CHANGED'}):
             current = engine.store.load(state.run_id, state.scope_id)
             return {**engine.output(current, 'harness_finalize'), 'workflow_version': WORKFLOW_VERSION}

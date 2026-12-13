@@ -383,11 +383,14 @@ class FileEdit(Contract):
         return value
 
 
+PATCH_FILE_LIMIT = 8
+
+
 class PatchProposal(Contract):
     summary: str
     evidence_refs: list[str] = Field(min_length=1)
     rule_refs: list[str] = Field(default_factory=list, max_length=50)
-    edits: list[FileEdit] = Field(min_length=1, max_length=8)
+    edits: list[FileEdit] = Field(min_length=1, max_length=PATCH_FILE_LIMIT)
     guidance_ack: list[GuidanceAck] = Field(default_factory=list)
 
 

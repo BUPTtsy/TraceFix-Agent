@@ -5,7 +5,7 @@ from typing import Literal
 
 from pydantic import Field, StrictBool, StrictInt, model_validator
 
-from tracefix.runtime.contracts import Contract, new_id
+from tracefix.runtime.contracts import Contract, digest, new_id
 
 
 Lifecycle = Literal['CREATED', 'RUNNING', 'STOPPING', 'STOPPED', 'COMPLETED', 'BLOCKED', 'FAILED']
@@ -33,6 +33,9 @@ class HarnessJob(Contract):
     blocker: str | None = None
     initialization_ref: str | None = None
     plan_ref: str | None = None
+    plan_history: list[dict] = Field(default_factory=list)
+    pending_replan: dict | None = None
+    planning_loop: dict | None = None
     quality: Literal['RECOVERABLE', 'INCREMENT_VERIFIED', 'MERGE_READY'] = 'RECOVERABLE'
     final_verification_ref: str | None = None
     final_source_manifest: str | None = None
@@ -202,6 +205,24 @@ class TaskPlan(ArtifactIdentity):
         return self
 
 
+def plan_fingerprint(plan):
+    pending = {item.harness_task_id: item for item in plan.work_items}
+    hashes = {}
+    while pending:
+        ready = [item for item in pending.values() if set(item.depends_on) <= hashes.keys()]
+        if not ready:
+            raise ValueError('计算计划指纹时发现无法满足的依赖')
+        for item in ready:
+            hashes[item.harness_task_id] = digest({
+                'title': ' '.join(item.title.split()),
+                'acceptance_refs': sorted(set(item.acceptance_refs)),
+                'allowed_files': sorted(set(item.allowed_files)),
+                'writable_files': sorted(set(item.writable_files)),
+                'depends_on': sorted(hashes[key] for key in set(item.depends_on))})
+            pending.pop(item.harness_task_id)
+    return digest(sorted(hashes.values()))
+
+
 class SessionHandoff(ArtifactIdentity):
     kind: Literal['session_handoff'] = 'session_handoff'
     input_commit: str
@@ -281,7 +302,8 @@ class HarnessFeedback(ArtifactIdentity):
     verification_ref: str
     summary: str
     # 反馈来源：验证失败、重复提交已失败候选、无进展纠偏；failure_ref 指向已清洗、已裁剪的结构化失败摘要。
-    reason: Literal['verification_failed', 'duplicate_candidate', 'strategy_correction'] = 'verification_failed'
+    reason: Literal['verification_failed', 'duplicate_candidate', 'strategy_correction',
+                    'scope_violation'] = 'verification_failed'
     failure_ref: str | None = None
 
 
