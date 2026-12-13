@@ -419,3 +419,38 @@ def test_new_checkout_checks_requested_source_commit(tmp_path, monkeypatch):
     with pytest.raises(PermissionError, match='source commit'):
         prepare_checkout({'repository': 'owner/app', 'base': 'main', 'source_commit': 'wrong'}, destination)
     assert clone_arguments[0][-2] == 'https://github.com/owner/app.git'
+
+
+def test_registry_lock_bounds_in_process_wait_and_releases_lock_table(tmp_path):
+    """同进程线程间的等待同样受 timeout 约束并按 REGISTRY_BUSY 报忙；锁释放后进程内锁表不保留该路径。"""
+    import threading
+
+    from tracefix import repository_registry
+
+    target = tmp_path / 'execution'
+    held, release, outcome = threading.Event(), threading.Event(), {}
+
+    def hold():
+        with repository_registry.registry_lock(target):
+            held.set()
+            release.wait(30)
+
+    def contend():
+        try:
+            with repository_registry.registry_lock(target, timeout=0.2):
+                outcome['acquired'] = True
+        except repository_registry.RepositoryError as error:
+            outcome['code'] = error.code
+
+    holder = threading.Thread(target=hold, daemon=True)
+    holder.start()
+    assert held.wait(5)
+    contender = threading.Thread(target=contend, daemon=True)
+    contender.start()
+    contender.join(5)
+    waited_past_timeout = contender.is_alive()
+    release.set()
+    holder.join(5)
+    contender.join(30)
+    assert not waited_past_timeout and outcome == {'code': 'REGISTRY_BUSY'}
+    assert not any(key.startswith(str(target.resolve()).casefold()) for key in repository_registry._locks)

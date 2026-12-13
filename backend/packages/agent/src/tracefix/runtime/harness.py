@@ -5,7 +5,7 @@ import json
 import inspect
 import os
 import re
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from copy import deepcopy
 from pathlib import Path
 
@@ -18,7 +18,8 @@ from tracefix.execution.harness_revision import (RevisionReceipt, cumulative_dif
 from tracefix.execution.repository import plain_root, run_git
 from tracefix.runtime.continuation import derive_run
 from tracefix.runtime.contracts import Outcome, Phase, RunState, RunStatus, digest, new_id
-from tracefix.runtime.harness_contracts import (FROZEN_WRITE_SCOPE, UNSTARTED_RECOVERY, HarnessFeedback,
+from tracefix.runtime.harness_contracts import (FROZEN_WRITE_SCOPE, UNSTARTED_RECOVERY, ExecutionLockBusy,
+    HarnessFeedback,
     HarnessJob, HarnessSession, HarnessWorkItem, InitializationManifest, SessionHandoff, TaskPlan, VerificationCommand,
     VerificationRecord, ExecutionCheckpoint, revision_failure_keys, scope_violation_failure,
     scope_violation_identity, unstarted_snapshot)
@@ -540,10 +541,19 @@ class HarnessRuntime:
                 expected_revision=job.revision, session_id=session.session_id)
 
     def resume(self, engine, state, inspection_ref, *, owner=None):
-        """以新的 owner epoch 恢复已确认停止的同一逻辑 invocation。"""
+        """以新的 owner epoch 恢复已确认停止的同一逻辑 invocation。换主与执行目录的隔离/创建共用执行级锁，
+        旧执行者仍在目录临界区内时换主按锁忙失败、可重试；凭据不对应任何执行时无目录可护，交 store 拒绝。"""
         job = self.job(state)
+        stopped = next((execution for execution in self.store.list_executions(job.job_id, scope_id=state.scope_id)
+                        if execution.checkpoint_ref == inspection_ref), None)
+        with self._execution_lock(state, stopped) if stopped else nullcontext():
+            claimed = self._claim_resume(state, job, inspection_ref, owner or self.owner)
+        self.owner, self.owner_epoch = owner or self.owner, claimed.owner_epoch
+        return engine.changed(state, run_status=RunStatus.RUNNING)
+
+    def _claim_resume(self, state, job, inspection_ref, owner):
         try:
-            claimed = self.store.claim_resume(job.job_id, job.revision, owner or self.owner,
+            return self.store.claim_resume(job.job_id, job.revision, owner,
                 scope_id=state.scope_id, inspection_ref=inspection_ref)
         except (OSError, ValueError) as error:
             if not isinstance(error, HarnessConflict):
@@ -551,8 +561,6 @@ class HarnessRuntime:
                 self.store.block_job(job.job_id, 'RECOVERY_ARTIFACTS_MISSING', scope_id=state.scope_id,
                     expected_revision=current.revision)
             raise
-        self.owner, self.owner_epoch = owner or self.owner, claimed.owner_epoch
-        return engine.changed(state, run_status=RunStatus.RUNNING)
 
     def _update_execution(self, state, execution, status, **fields):
         return self.store.update_execution(execution.execution_id, scope_id=state.scope_id,
@@ -705,9 +713,8 @@ class HarnessRuntime:
     def _execution_request(self, engine, state, session, execution, prompt, output_schema, toolchain_image):
         """执行目录的隔离、创建与宿主记录写入在执行级独占锁内完成，并在锁内复核本执行者的 owner/epoch 围栏：
         旧执行者迟到时不能改名或覆盖新执行者正在创建的目录。"""
-        directory = (self._directory(state.harness_job_id) / 'sessions' / session.session_id / 'executions'
-                     / execution.execution_id)
-        with self._execution_lock(state, execution, directory):
+        directory = self._execution_directory(state.harness_job_id, execution)
+        with self._execution_lock(state, execution):
             self._require_execution_fence(state, execution)
             host = self._read(state)
             sdk_workspace, prior_sdk_session = self._execution_workspace(engine, state, session, execution,
@@ -720,18 +727,24 @@ class HarnessRuntime:
             self._write(state, host)
         return sdk_workspace, request
 
-    @staticmethod
-    @contextmanager
-    def _execution_lock(state, execution, directory):
-        """执行级进程间独占锁（复用仓库注册表的 OS 文件锁，进程退出即释放，不留陈旧锁）。"""
-        from tracefix.repository_registry import RepositoryError, registry_lock
+    def _execution_directory(self, job_id, execution):
+        return self._directory(job_id) / 'sessions' / execution.session_id / 'executions' / execution.execution_id
 
+    @contextmanager
+    def _execution_lock(self, state, execution):
+        """执行级进程间独占锁（复用仓库注册表的 OS 文件锁与等待上限，进程退出即释放，不留陈旧锁）。
+        等待超时是可重试的锁忙（ExecutionLockBusy），与围栏失效的 HarnessConflict 区分。"""
+        from tracefix import repository_registry
+
+        directory = self._execution_directory(state.harness_job_id, execution)
         with ExitStack() as held:
             try:
-                held.enter_context(registry_lock(directory))
-            except RepositoryError as error:
-                raise HarnessConflict(f'执行目录锁被占用：job={state.harness_job_id} '
-                                      f'execution={execution.execution_id}') from error
+                held.enter_context(repository_registry.registry_lock(directory))
+            except repository_registry.RepositoryError as error:
+                if error.code != 'REGISTRY_BUSY':
+                    raise
+                raise ExecutionLockBusy(f'执行锁等待超时，稍后重试：job={state.harness_job_id} '
+                                        f'execution={execution.execution_id}') from error
             yield
 
     def _require_execution_fence(self, state, execution):

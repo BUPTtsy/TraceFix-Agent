@@ -8,7 +8,7 @@ from tracefix.messages import error_message
 from tracefix.model.gateway import ModelError, ModelOutputError
 from tracefix.runtime.contracts import BudgetExceeded, Outcome, Phase, ReplayUnbound, RunState, RunStatus
 from tracefix.runtime.guidance import GuidanceRejected
-from tracefix.runtime.harness_contracts import owner_fence_lost
+from tracefix.runtime.harness_contracts import ExecutionLockBusy, owner_fence_lost
 from tracefix.storage.artifacts import redact, sanitize
 from tracefix.storage.harness import HarnessConflict
 from tracefix.storage.presentation import label
@@ -89,6 +89,12 @@ def replan_interrupted(job, state, node, error):
     return bool(job.pending_replan) or installed_for_session
 
 
+def resumable_interruption(job, state, node, error):
+    """不阻断 Job、只暂停 Run 的可恢复中断：重规划中的进程/基础设施中断，或执行锁等待超时（可重试的锁忙）。"""
+    return (replan_interrupted(job, state, node, error)
+            or job.status == 'RUNNING' and isinstance(error, ExecutionLockBusy))
+
+
 def harness_failure(engine, state, node, error):
     job = engine.harness.job(state)
     if owner_fence_lost(job, engine.harness.owner, engine.harness.owner_epoch):
@@ -96,7 +102,7 @@ def harness_failure(engine, state, node, error):
         raise HarnessConflict(f'节点失败时 owner/epoch 已失效：job={job.job_id} node={node} '
             f'owner={engine.harness.owner} owner_epoch={engine.harness.owner_epoch} '
             f'current_epoch={job.owner_epoch}') from error
-    interrupted_plan = replan_interrupted(job, state, node, error)
+    interrupted_plan = resumable_interruption(job, state, node, error)
     if job.status == 'RUNNING' and not interrupted_plan:
         # 以本运行时取得的 owner/epoch 原子阻断：检查与阻断之间执行权被取得时 store 仍会拒绝。
         engine.harness.store.block_job(job.job_id, 'HARNESS_NODE_FAILED',

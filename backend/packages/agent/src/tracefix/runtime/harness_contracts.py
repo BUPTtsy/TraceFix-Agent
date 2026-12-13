@@ -242,6 +242,10 @@ def planned_items_digest(items):
     return digest(entries)
 
 
+class ExecutionLockBusy(RuntimeError):
+    """执行级目录锁在等待上限内未取得：另一执行者仍在目录临界区内，属可重试的暂时忙碌，不是围栏冲突。"""
+
+
 def owner_fence_lost(job, owner, owner_epoch):
     """执行权围栏是否已失效：Job 已归属其他 owner，或调用方持有的 epoch 已不是当前 epoch（None 表示不核对该项）。"""
     return (owner is not None and job.owner not in {None, owner}

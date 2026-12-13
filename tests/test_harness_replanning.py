@@ -1,4 +1,6 @@
 import json
+import threading
+from contextlib import contextmanager
 
 import pytest
 
@@ -6,7 +8,7 @@ from types import SimpleNamespace
 
 from tests.test_harness_graph import create_harness_engine
 from tests.test_harness_store import coder, initialized, ledger, postgres_harness_pair  # noqa: F401  两种 store 共用夹具
-from tracefix import harness_control
+from tracefix import harness_control, repository_registry
 from tracefix.agents.claude_sdk_adapter import ExecutionInspection, ExecutionResult
 from tracefix.execution.candidate_export import SDKWorkspace
 from tracefix.runtime.contracts import PATCH_FILE_LIMIT, digest
@@ -286,8 +288,8 @@ def crash_points(harness, state, boundary):
             (harness, '_proposed_plan', crash_proposed), (SDKWorkspace, 'clean_execution', crash_created)]
 
 
-async def control_resume(engine, state, harness, patch):
-    """经真实控制面 stop → resume.check → inspect 取得恢复凭据，再以新 owner 恢复同一逻辑调用。"""
+async def control_inspection(engine, state, harness, patch):
+    """经真实控制面 stop → resume.check → inspect 取得恢复凭据。"""
     restore = harness_control.restore_harness_runtime
 
     async def stopped_inspection(execution_id):
@@ -308,7 +310,12 @@ async def control_resume(engine, state, harness, patch):
     assert (view['control_status'], view['can_resume'], view['resume_blockers']) == ('STOPPED', True, [])
     await control.dispatch(harness_control.ControlRequest(operation='resume.check', fields=identity))
     job = harness.job(state)
-    inspection_ref = await control.inspect(job, control.state(job))
+    return await control.inspect(job, control.state(job))
+
+
+async def control_resume(engine, state, harness, patch):
+    """经真实控制面取得恢复凭据后，以新 owner 恢复同一逻辑调用。"""
+    inspection_ref = await control_inspection(engine, state, harness, patch)
     current = engine.store.load(engine.current_run, state.scope_id)
     return harness.resume(engine, current, inspection_ref, owner='new-owner')
 
@@ -655,9 +662,8 @@ async def test_node_boundary_stop_keeps_sealed_input_for_scope_feedback(tmp_path
     assert (job.status, job.plan_version) == ('COMPLETED', 2)
 
 
-async def test_stale_owner_cannot_quarantine_new_owner_workspace(tmp_path, monkeypatch):
-    """旧 owner 读到 PREPARED 后挂起，新 owner 恢复并正在建执行目录：旧 owner 迟到时须在执行锁内复核围栏而拒绝改名。"""
-    engine, state, harness, scenario = await setup_job(tmp_path, 'scope')
+async def suspend_planner(engine, state, harness, monkeypatch):
+    """重规划 planner 执行已登记、尚未建目录时中断；返回被挂起的调用参数与该执行的目录。"""
     execution_request, captured = harness._execution_request, {}
 
     def suspend(engine_view, current, session, execution, *args):
@@ -669,16 +675,44 @@ async def test_stale_owner_cannot_quarantine_new_owner_workspace(tmp_path, monke
     with monkeypatch.context() as patch:
         patch.setattr(harness, '_execution_request', suspend)
         await engine.run(state)
-    current = engine.store.load(engine.current_run, state.scope_id)
-    with monkeypatch.context() as patch:
-        await control_resume(engine, current, harness, patch)
     _engine, stale_state, session, stale, *_rest = captured['call']
     target = (harness._directory(stale_state.harness_job_id) / 'sessions' / session.session_id / 'executions'
               / stale.execution_id)
+    return captured['call'], target
+
+
+@contextmanager
+def held_execution_lock(target, patch):
+    """另一线程（等价于迟到的旧 owner）持有该执行的目录锁；锁等待上限缩短以免测试久等。"""
+    acquire, held, release = repository_registry.registry_lock, threading.Event(), threading.Event()
+
+    def hold():
+        with acquire(target):
+            held.set()
+            release.wait(30)
+
+    holder = threading.Thread(target=hold, daemon=True)
+    holder.start()
+    assert held.wait(5)
+    patch.setattr(repository_registry, 'registry_lock', lambda path, timeout=0.2: acquire(path, timeout))
+    try:
+        yield
+    finally:
+        release.set()
+        holder.join(5)
+
+
+async def test_stale_owner_cannot_quarantine_new_owner_workspace(tmp_path, monkeypatch):
+    """旧 owner 读到 PREPARED 后挂起，新 owner 恢复并正在建执行目录：旧 owner 迟到时须在执行锁内复核围栏而拒绝改名。"""
+    engine, state, harness, scenario = await setup_job(tmp_path, 'scope')
+    call, target = await suspend_planner(engine, state, harness, monkeypatch)
+    current = engine.store.load(engine.current_run, state.scope_id)
+    with monkeypatch.context() as patch:
+        await control_resume(engine, current, harness, patch)
     target.mkdir(parents=True)
     (target / 'new-owner.txt').write_text('新 owner 正在创建', encoding='utf-8')
     with pytest.raises(HarnessConflict, match='owner/epoch'):
-        harness._execution_request(*captured['call'])
+        harness._execution_request(*call)
     assert (target / 'new-owner.txt').is_file() and not list(target.parent.glob('*.orphan-*'))
 
 
@@ -723,3 +757,34 @@ async def test_stale_seal_failure_does_not_block_new_owner(tmp_path, monkeypatch
             await engine.run(state)
     job = harness.job(state)
     assert (job.status, job.blocker, job.owner) == ('RUNNING', None, 'new-owner')
+
+
+async def test_execution_lock_busy_pauses_without_blocking_job(tmp_path, monkeypatch):
+    """新 owner 等执行锁超时属于可重试的锁忙：不阻断 Job，Run 暂停；锁释放后同一 owner 重入即可完成。"""
+    engine, state, harness, scenario = await setup_job(tmp_path, 'scope')
+    _call, target = await suspend_planner(engine, state, harness, monkeypatch)
+    current = engine.store.load(engine.current_run, state.scope_id)
+    with monkeypatch.context() as patch:
+        resumed = await control_resume(engine, current, harness, patch)
+    with monkeypatch.context() as patch, held_execution_lock(target, patch):
+        paused = await engine.run(resumed)
+    job = harness.job(state)
+    assert (job.status, job.blocker) == ('RUNNING', None)
+    assert paused['data']['run_status'] == 'PAUSED' and paused['data']['error_details']['type'] == 'ExecutionLockBusy'
+    await engine.run(engine.store.load(engine.current_run, state.scope_id))
+    assert harness.job(state).status == 'COMPLETED'
+
+
+async def test_resume_takeover_waits_for_execution_lock(tmp_path, monkeypatch):
+    """换主（claim_resume）与执行目录操作共用执行级锁：旧 owner 仍在目录临界区内时恢复按锁忙失败，Job 保持 STOPPED。"""
+    engine, state, harness, scenario = await setup_job(tmp_path, 'scope')
+    _call, target = await suspend_planner(engine, state, harness, monkeypatch)
+    current = engine.store.load(engine.current_run, state.scope_id)
+    with monkeypatch.context() as patch:
+        inspection_ref = await control_inspection(engine, current, harness, patch)
+    with monkeypatch.context() as patch, held_execution_lock(target, patch):
+        with pytest.raises(RuntimeError, match='执行锁'):
+            harness.resume(engine, current, inspection_ref, owner='new-owner')
+    assert harness.job(state).status == 'STOPPED'
+    await engine.run(harness.resume(engine, current, inspection_ref, owner='new-owner'))
+    assert harness.job(state).status == 'COMPLETED'

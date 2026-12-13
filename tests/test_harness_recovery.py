@@ -104,7 +104,8 @@ def test_missing_snapshot_blocks_runtime_resume_without_clearing_stop(ledger):
     job, session, execution, checkpoint, reference = stopped_execution(ledger)
     ledger.artifacts._path('scope', session.run_id, checkpoint.workspace_snapshot_ref).unlink()
     runtime = object.__new__(HarnessRuntime)
-    runtime.store, runtime.owner = ledger, 'next-owner'
+    # 恢复换主在执行级目录锁内进行，锁文件位于运行时宿主根目录下。
+    runtime.store, runtime.owner, runtime.root = ledger, 'next-owner', ledger.artifacts.root.parent / 'harness'
     state = SimpleNamespace(scope_id='scope', harness_job_id='job')
     with pytest.raises((OSError, ValueError)):
         runtime.resume(SimpleNamespace(), state, reference)

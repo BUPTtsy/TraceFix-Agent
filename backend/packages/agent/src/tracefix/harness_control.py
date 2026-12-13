@@ -118,8 +118,9 @@ class HarnessControl:
         frozen = self.artifacts.json(state.scope_id, initializer.run_id, job.config_ref)
         write_scope = frozen.get(FROZEN_WRITE_SCOPE)
         if not isinstance(write_scope, dict):
-            # 旧工件中该项已被落盘脱敏，本就不可用；不回退任何默认授权。
-            raise ValueError(f'冻结配置缺少写入范围 {FROZEN_WRITE_SCOPE}：job={job.job_id} config_ref={job.config_ref}')
+            # 旧工件中该项已被落盘脱敏，本就不可用；不回退任何默认授权，以冲突（409）带上下文拒绝。
+            raise HarnessConflict(f'冻结配置缺少写入范围 {FROZEN_WRITE_SCOPE}：job={job.job_id} '
+                                  f'config_ref={job.config_ref}')
         workspace = Workspace(Path(source['workspace_root']), write_scope['allowed_files'],
             protected_paths=write_scope['protected_paths'])
         workspace.repository_snapshot = source
@@ -193,9 +194,10 @@ class HarnessControl:
         job = self.job(request.fields)
         state = self.state(job)
         if request.operation == 'stop':
+            # 先按冻结配置重建 engine 视图：配置不可用时在登记停止意图之前拒绝，Job 不进入 STOPPING。
+            engine = self.engine(state)
             job = self.authority.request_stop(job.job_id, job.revision, scope_id=job.scope_id)
             try:
-                engine = self.engine(state)
                 runtime = restore_harness_runtime(engine, state, store=self.authority)
                 await runtime.stop(engine, state)
             finally:

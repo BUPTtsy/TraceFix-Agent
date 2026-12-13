@@ -29,7 +29,8 @@ class RepositoryError(ValueError):
         return {'code': self.code, 'message': self.message, 'status': self.status}
 
 
-_locks: dict[str, threading.RLock] = {}
+# 进程内锁表：路径 -> [RLock, 持有或等待中的线程数]；计数归零即移除，按执行等路径使用时不会无界增长。
+_locks: dict[str, list] = {}
 _locks_guard = threading.Lock()
 
 
@@ -39,18 +40,36 @@ class RegistryDumper(yaml.SafeDumper):
 
 
 @contextmanager
+def _thread_lock(key: str, timeout: float):
+    """同进程线程间互斥：等待受 timeout 约束，超时与文件锁忙一样报 REGISTRY_BUSY。"""
+    with _locks_guard:
+        entry = _locks.setdefault(key, [threading.RLock(), 0])
+        entry[1] += 1
+    try:
+        if not entry[0].acquire(timeout=timeout):
+            raise RepositoryError('REGISTRY_BUSY', '仓库配置写入繁忙', 409)
+        try:
+            yield
+        finally:
+            entry[0].release()
+    finally:
+        with _locks_guard:
+            entry[1] -= 1
+            if not entry[1]:
+                del _locks[key]
+
+
+@contextmanager
 def registry_lock(path: Path, timeout: float = 15):
     lock_path = Path(str(path.resolve()) + '.lock')
     lock_path.parent.mkdir(parents=True, exist_ok=True)
-    with _locks_guard:
-        thread_lock = _locks.setdefault(str(lock_path).casefold(), threading.RLock())
-    with thread_lock:
+    deadline = time.monotonic() + timeout
+    with _thread_lock(str(lock_path).casefold(), timeout):
         with lock_path.open('a+b') as handle:
             handle.seek(0, os.SEEK_END)
             if not handle.tell():
                 handle.write(b'0')
                 handle.flush()
-            deadline = time.monotonic() + timeout
             while True:
                 try:
                     handle.seek(0)

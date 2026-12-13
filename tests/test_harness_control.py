@@ -294,5 +294,18 @@ def test_control_engine_rejects_frozen_config_without_write_scope(control, monke
     _engine, state, _config = configured_runtime(control, monkeypatch)
     state = state.model_copy(update={'run_id': 'run-init', 'repo_snapshot_ref': control.artifacts.put(
         'scope', 'run-init', {'workspace_root': str(control.root / 'repo')})})
-    with pytest.raises(ValueError, match='job=job'):
+    with pytest.raises(HarnessConflict, match='job=job'):
         control.engine(state)
+
+
+async def test_stop_rejects_frozen_config_without_write_scope_before_stopping(control, monkeypatch):
+    """旧冻结配置缺少写入范围：stop 在登记停止意图之前即以带 Job 与配置引用的冲突拒绝，Job 不进入 STOPPING。"""
+    _engine, state, _config = configured_runtime(control, monkeypatch)
+    state = state.model_copy(update={'run_id': 'run-init', 'repo_snapshot_ref': control.artifacts.put(
+        'scope', 'run-init', {'workspace_root': str(control.root / 'repo')})})
+    control.store.save(state)
+    before = control.authority.get_job('job', scope_id='scope')
+    with pytest.raises(HarnessConflict, match='job=job .*config_ref='):
+        await control.dispatch(ControlRequest(operation='stop', fields=ControlIdentity(task_id='task', scope_id='scope')))
+    job = control.authority.get_job('job', scope_id='scope')
+    assert (job.status, job.revision, job.stop_request_id) == (before.status, before.revision, None)
