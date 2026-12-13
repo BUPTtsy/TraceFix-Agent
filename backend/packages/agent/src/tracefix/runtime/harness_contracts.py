@@ -242,6 +242,12 @@ def planned_items_digest(items):
     return digest(entries)
 
 
+def owner_fence_lost(job, owner, owner_epoch):
+    """执行权围栏是否已失效：Job 已归属其他 owner，或调用方持有的 epoch 已不是当前 epoch（None 表示不核对该项）。"""
+    return (owner is not None and job.owner not in {None, owner}
+            or owner_epoch is not None and job.owner_epoch != owner_epoch)
+
+
 def unstarted_snapshot(execution):
     """未启动执行的停止快照：没有工作区可冻结，改以该执行不可变的调用身份作为可核对内容。"""
     return {'kind': UNSTARTED_RECOVERY, 'execution_id': execution.execution_id,

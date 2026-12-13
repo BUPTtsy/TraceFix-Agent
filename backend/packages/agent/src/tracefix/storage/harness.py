@@ -11,7 +11,7 @@ from tracefix.runtime.harness_contracts import (
     UNSTARTED_RECOVERY, ExecutionAttempt, ExecutionCheckpoint, HarnessEvent, HarnessFeedback, HarnessJob,
     HarnessSession, HarnessWorkItem, InitializationManifest, SdkExecution, SessionHandoff,
     TaskPlan, VerificationRecord, VerificationEvidence, plan_fingerprint, planned_items_digest,
-    revision_failure_keys, scope_violation_failure, snapshot_changes,
+    owner_fence_lost, revision_failure_keys, scope_violation_failure, snapshot_changes,
 )
 
 # 列举与领取的稳定顺序：Postgres 加载行序不保证，两种 store 统一按持久化字段排序。
@@ -186,8 +186,7 @@ class MemoryHarnessStore:
         """owner/owner_epoch 给出时在同一事务内核对围栏：执行权已被新 owner 取得时拒绝阻断。"""
         with self._atomic(job_id, scope_id):
             job = self._job(job_id, scope_id)
-            if (owner is not None and job.owner not in {None, owner}
-                    or owner_epoch is not None and job.owner_epoch != owner_epoch):
+            if owner_fence_lost(job, owner, owner_epoch):
                 raise HarnessConflict(f'阻断请求的 owner/epoch 已失效：job={job_id} blocker={blocker} '
                                       f'owner={owner} owner_epoch={owner_epoch} current_epoch={job.owner_epoch}')
             self._cas(job, expected_revision)

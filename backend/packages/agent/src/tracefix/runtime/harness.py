@@ -5,6 +5,7 @@ import json
 import inspect
 import os
 import re
+from contextlib import ExitStack, contextmanager
 from copy import deepcopy
 from pathlib import Path
 
@@ -453,6 +454,7 @@ class HarnessRuntime:
             session = self.store.get_session(execution.session_id, scope_id=state.scope_id)
             stop_state = state.model_copy(update={'run_id': session.run_id,
                 'harness_session_id': session.session_id})
+            receipt_ref = entry.get('stop_receipt_ref')
             if interrupt is not None:
                 receipt = interrupt(execution.execution_id, job.stop_request_id,
                     self.config.stop_grace_seconds)
@@ -463,18 +465,21 @@ class HarnessRuntime:
                 host = self._read(state)
                 host['executions'][execution.execution_id]['stop_receipt_ref'] = receipt_ref
                 self._write(state, host)
-            if not await self._writers_stopped(engine, stop_state, execution, runner):
+            if not await self._writers_stopped(engine, stop_state, execution, runner, receipt_ref=receipt_ref):
                 try:
                     self._update_execution(state, execution, 'INTERRUPTING',
                         stop_request_id=job.stop_request_id)
                 except HarnessConflict:
                     pass
                 continue
-            await self._stop_checkpoint(engine, state, stop_state, execution, workspace, session, runner)
+            await self._stop_checkpoint(engine, state, stop_state, execution, workspace, session, runner,
+                                        receipt_ref=receipt_ref)
         return self.job(state)
 
-    async def _stop_checkpoint(self, engine, state, stop_state, execution, workspace, session, runner):
-        """写入者已停止后封存停止 checkpoint，并在无外部 blocker 时确认停止。"""
+    async def _stop_checkpoint(self, engine, state, stop_state, execution, workspace, session, runner,
+                               *, receipt_ref=None):
+        """写入者已停止后封存停止 checkpoint，并在无外部 blocker 时确认停止。节点边界停止（执行已封存）
+        沿用原封存 checkpoint 的冻结输入快照，恢复后越界反馈仍可由 store 复核实际改动。"""
         current = self.store.get_execution(execution.execution_id, scope_id=state.scope_id)
         if current.status == 'STOPPED':
             return
@@ -489,8 +494,10 @@ class HarnessRuntime:
             pending = pending_harness_operations(engine.store, state)
             checkpoint_execution = current.model_copy(update={'pending_operations': sorted(
                 set(current.pending_operations) | set(pending))})
+            sealed = engine.get(stop_state, current.checkpoint_ref) if boundary and current.checkpoint_ref else {}
             checkpoint_ref = self._checkpoint(engine, stop_state, session, checkpoint_execution, workspace,
-                result, snapshot_ref, writers_stopped=True, recovery_reason=boundary)
+                result, snapshot_ref, writers_stopped=True, recovery_reason=boundary, stop_receipt_ref=receipt_ref,
+                input_snapshot_ref=sealed.get('input_snapshot_ref'))
             job = self.job(state)
             pending = pending_harness_operations(engine.store, state)
             if pending and job.blocker != 'EXTERNAL_OPERATION_UNKNOWN':
@@ -521,8 +528,9 @@ class HarnessRuntime:
         checkpoint_execution = execution.model_copy(update={'pending_operations': sorted(
             set(execution.pending_operations) | set(pending))})
         result = ExecutionResult(execution_id=execution.execution_id, status='STOPPED')
+        receipt_ref = self._read(state).get('executions', {}).get(execution.execution_id, {}).get('stop_receipt_ref')
         checkpoint_ref = self._checkpoint(engine, stop_state, session, checkpoint_execution, None, result,
-            snapshot_ref, writers_stopped=True, recovery_reason=UNSTARTED_RECOVERY)
+            snapshot_ref, writers_stopped=True, recovery_reason=UNSTARTED_RECOVERY, stop_receipt_ref=receipt_ref)
         job = self.job(state)
         if pending and job.blocker != 'EXTERNAL_OPERATION_UNKNOWN':
             job = self.store.block_job(job.job_id, 'EXTERNAL_OPERATION_UNKNOWN', scope_id=state.scope_id,
@@ -568,9 +576,7 @@ class HarnessRuntime:
         engine.event(state, kind, {**payload, 'execution_id': execution.execution_id,
             'owner_epoch': execution.owner_epoch})
 
-    async def _writers_stopped(self, engine, state, execution, runner):
-        entry = self._read(state).get('executions', {}).get(execution.execution_id, {})
-        receipt_ref = entry.get('stop_receipt_ref')
+    async def _writers_stopped(self, engine, state, execution, runner, *, receipt_ref):
         receipt = engine.get(state, receipt_ref) if receipt_ref else {}
         confirmed = (receipt.get('execution_id') == execution.execution_id
             and receipt.get('stop_request_id') == self.job(state).stop_request_id
@@ -587,7 +593,8 @@ class HarnessRuntime:
         return confirmed
 
     def _checkpoint(self, engine, state, session, execution, sdk_workspace, result, snapshot_ref,
-                    *, writers_stopped=False, recovery_reason=None, input_snapshot_ref=None):
+                    *, writers_stopped=False, recovery_reason=None, input_snapshot_ref=None,
+                    stop_receipt_ref=None):
         transcript_ref = None
         if result.transcript_ref:
             transcript = Path(result.transcript_ref)
@@ -612,8 +619,7 @@ class HarnessRuntime:
             stop_request_id=self.job(state).stop_request_id,
             pending_operations=list(execution.pending_operations), recovery_reason=recovery_reason,
             writers_alive=not writers_stopped, artifacts_consistent=writers_stopped,
-            stop_receipt_ref=self._read(state).get('executions', {}).get(
-                execution.execution_id, {}).get('stop_receipt_ref'))
+            stop_receipt_ref=stop_receipt_ref)
         return engine.put(state, checkpoint.model_dump(mode='json'), name='SDK执行checkpoint')
 
     async def _execute(self, engine, state, role, prompt, *, output_schema=None, toolchain_image=''):
@@ -697,11 +703,49 @@ class HarnessRuntime:
         return session, execution, prompt, toolchain_image
 
     def _execution_request(self, engine, state, session, execution, prompt, output_schema, toolchain_image):
+        """执行目录的隔离、创建与宿主记录写入在执行级独占锁内完成，并在锁内复核本执行者的 owner/epoch 围栏：
+        旧执行者迟到时不能改名或覆盖新执行者正在创建的目录。"""
+        directory = (self._directory(state.harness_job_id) / 'sessions' / session.session_id / 'executions'
+                     / execution.execution_id)
+        with self._execution_lock(state, execution, directory):
+            self._require_execution_fence(state, execution)
+            host = self._read(state)
+            sdk_workspace, prior_sdk_session = self._execution_workspace(engine, state, session, execution,
+                                                                         host, directory)
+            request = self._sdk_request(session, execution, prompt, output_schema, toolchain_image,
+                                        sdk_workspace, prior_sdk_session)
+            host['executions'][execution.execution_id] = {'session_id': session.session_id,
+                'directory': str(sdk_workspace.execution_dir), 'sdk_session_id': prior_sdk_session,
+                'prompt': prompt, 'input_hash': execution.input_hash}
+            self._write(state, host)
+        return sdk_workspace, request
+
+    @staticmethod
+    @contextmanager
+    def _execution_lock(state, execution, directory):
+        """执行级进程间独占锁（复用仓库注册表的 OS 文件锁，进程退出即释放，不留陈旧锁）。"""
+        from tracefix.repository_registry import RepositoryError, registry_lock
+
+        with ExitStack() as held:
+            try:
+                held.enter_context(registry_lock(directory))
+            except RepositoryError as error:
+                raise HarnessConflict(f'执行目录锁被占用：job={state.harness_job_id} '
+                                      f'execution={execution.execution_id}') from error
+            yield
+
+    def _require_execution_fence(self, state, execution):
+        current = self.store.get_execution(execution.execution_id, scope_id=state.scope_id)
+        if (current.owner, current.owner_epoch, current.status) != (
+                execution.owner, execution.owner_epoch, execution.status):
+            raise HarnessConflict(f'执行目录操作前 owner/epoch 已失效：job={state.harness_job_id} '
+                f'execution={execution.execution_id} owner={execution.owner} owner_epoch={execution.owner_epoch} '
+                f'current_owner={current.owner} current_epoch={current.owner_epoch} status={current.status}')
+
+    def _execution_workspace(self, engine, state, session, execution, host, directory):
+        """取得本次执行的 SDK 工作区：复用已登记目录，或在同一 Session 内清洁/分叉，或全新创建。"""
         from tracefix.execution.candidate_export import SDKWorkspace
 
-        host = self._read(state)
-        role, input_hash = execution.node_kind, execution.input_hash
-        directory = self._directory(state.harness_job_id) / 'sessions' / session.session_id / 'executions' / execution.execution_id
         existing = host['executions'].get(execution.execution_id)
         prior = [entry for entry in host['executions'].values()
                  if entry['session_id'] == session.session_id and entry is not existing]
@@ -710,23 +754,23 @@ class HarnessRuntime:
                 Path(prior[-1]['directory']).parent / execution.execution_id if prior else directory)
         if existing and Path(existing['directory']).is_dir():
             sdk_workspace = SDKWorkspace.load(Path(existing['directory']), engine.workspace)
-            prior_sdk_session = (execution.sdk_session_id if execution.status == 'STARTING'
-                else execution.sdk_session_id or existing.get('sdk_session_id'))
-        elif prior:
-            previous = prior[-1]
-            sdk_workspace = SDKWorkspace.load(Path(previous['directory']), engine.workspace)
-            if role == 'initializer' or (session.feedback_ref and
-                    engine.get(state, session.feedback_ref).get('reason') == 'scope_violation'):
-                sdk_workspace = sdk_workspace.clean_execution(execution.execution_id)
-                prior_sdk_session = None
-            else:
-                sdk_workspace = sdk_workspace.fork_execution(execution.execution_id)
-                prior_sdk_session = execution.sdk_session_id or previous.get('sdk_session_id')
-        else:
-            sdk_workspace = SDKWorkspace.create(engine.workspace, directory)
-            prior_sdk_session = execution.sdk_session_id
+            return sdk_workspace, (execution.sdk_session_id if execution.status == 'STARTING'
+                                   else execution.sdk_session_id or existing.get('sdk_session_id'))
+        if not prior:
+            return SDKWorkspace.create(engine.workspace, directory), execution.sdk_session_id
+        previous = prior[-1]
+        sdk_workspace = SDKWorkspace.load(Path(previous['directory']), engine.workspace)
+        if execution.node_kind == 'initializer' or (session.feedback_ref and
+                engine.get(state, session.feedback_ref).get('reason') == 'scope_violation'):
+            return sdk_workspace.clean_execution(execution.execution_id), None
+        return (sdk_workspace.fork_execution(execution.execution_id),
+                execution.sdk_session_id or previous.get('sdk_session_id'))
+
+    def _sdk_request(self, session, execution, prompt, output_schema, toolchain_image, sdk_workspace,
+                     prior_sdk_session):
+        role = execution.node_kind
         arguments = {'execution_id': execution.execution_id, 'session_id': session.session_id,
-            'input_hash': input_hash, 'role': role, 'prompt': prompt,
+            'input_hash': execution.input_hash, 'role': role, 'prompt': prompt,
             'workspace': sdk_workspace.source, 'config': self.config,
             'tools': ['Read', 'Glob', 'Grep', 'Agent'] if role == 'initializer'
                 else ['Read', 'Glob', 'Grep', 'Edit', 'Write', 'Bash', 'Agent'],
@@ -739,12 +783,7 @@ class HarnessRuntime:
             arguments['output_schema'] = output_schema
         if role == 'coder' and toolchain_image:
             arguments['toolchain_image'] = toolchain_image
-        request = SdkExecutionRequest(**arguments)
-        host['executions'][execution.execution_id] = {'session_id': session.session_id,
-            'directory': str(sdk_workspace.execution_dir), 'sdk_session_id': prior_sdk_session,
-            'prompt': prompt, 'input_hash': input_hash}
-        self._write(state, host)
-        return sdk_workspace, request
+        return SdkExecutionRequest(**arguments)
 
     @staticmethod
     def _quarantine_orphan(state, execution, target):
@@ -826,7 +865,8 @@ class HarnessRuntime:
             result = result.model_copy(update={'status': 'UNKNOWN', 'error_code': 'SDK_STOP_WITHOUT_INTENT'})
         elif current_job.stop_request_id and result.status in {'SUCCEEDED', 'FAILED'}:
             result = result.model_copy(update={'status': 'STOPPED', 'error_code': 'SDK_STOP_REQUESTED'})
-        writers_stopped = await self._writers_stopped(engine, state, execution, runner)
+        receipt_ref = self._read(state).get('executions', {}).get(execution.execution_id, {}).get('stop_receipt_ref')
+        writers_stopped = await self._writers_stopped(engine, state, execution, runner, receipt_ref=receipt_ref)
         if result.status == 'STOPPED':
             if not writers_stopped:
                 result = result.model_copy(update={'status': 'UNKNOWN',
@@ -839,7 +879,8 @@ class HarnessRuntime:
             input_snapshot_ref = engine.put(state, {**sdk_workspace.input_snapshot.model_dump(),
                 'exclusions': list(sdk_workspace.exclusions)}, name='执行冻结输入快照')
             checkpoint_ref = self._checkpoint(engine, state, session, execution, sdk_workspace, result,
-                snapshot_ref, writers_stopped=writers_stopped, input_snapshot_ref=input_snapshot_ref)
+                snapshot_ref, writers_stopped=writers_stopped, input_snapshot_ref=input_snapshot_ref,
+                stop_receipt_ref=receipt_ref)
             result_ref = engine.put(state, result.model_dump(mode='json'), name='SDK执行结果')
             execution = self._update_execution(state, execution, result.status,
                 result_ref=result_ref, sdk_session_id=result.sdk_session_id,
@@ -851,7 +892,7 @@ class HarnessRuntime:
             try:
                 job = self.job(state)
                 self.store.block_job(job.job_id, 'CHECKPOINT_FLUSH_FAILED', scope_id=state.scope_id,
-                    expected_revision=job.revision)
+                    expected_revision=job.revision, owner=execution.owner, owner_epoch=execution.owner_epoch)
             except Exception as blocker_error:
                 raise HarnessConflict(f'执行 {execution.execution_id} 刷盘失败且无法登记阻断：{blocker_error}') from error
             raise HarnessConflict('执行 checkpoint 或结果刷盘失败') from error

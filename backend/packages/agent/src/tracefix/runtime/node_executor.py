@@ -8,7 +8,9 @@ from tracefix.messages import error_message
 from tracefix.model.gateway import ModelError, ModelOutputError
 from tracefix.runtime.contracts import BudgetExceeded, Outcome, Phase, ReplayUnbound, RunState, RunStatus
 from tracefix.runtime.guidance import GuidanceRejected
+from tracefix.runtime.harness_contracts import owner_fence_lost
 from tracefix.storage.artifacts import redact, sanitize
+from tracefix.storage.harness import HarnessConflict
 from tracefix.storage.presentation import label
 from tracefix.storage.store import UnknownOperation
 
@@ -89,9 +91,14 @@ def replan_interrupted(job, state, node, error):
 
 def harness_failure(engine, state, node, error):
     job = engine.harness.job(state)
+    if owner_fence_lost(job, engine.harness.owner, engine.harness.owner_epoch):
+        # 执行权已转移：旧进程既不阻断 Job，也不改写 Run（Run 已由新 owner 推进），带冲突结束。
+        raise HarnessConflict(f'节点失败时 owner/epoch 已失效：job={job.job_id} node={node} '
+            f'owner={engine.harness.owner} owner_epoch={engine.harness.owner_epoch} '
+            f'current_epoch={job.owner_epoch}') from error
     interrupted_plan = replan_interrupted(job, state, node, error)
     if job.status == 'RUNNING' and not interrupted_plan:
-        # 以本运行时取得的 owner/epoch 原子阻断：执行权已被新 owner 取得时 store 拒绝，旧进程带冲突结束。
+        # 以本运行时取得的 owner/epoch 原子阻断：检查与阻断之间执行权被取得时 store 仍会拒绝。
         engine.harness.store.block_job(job.job_id, 'HARNESS_NODE_FAILED',
             scope_id=state.scope_id, expected_revision=job.revision,
             owner=engine.harness.owner, owner_epoch=engine.harness.owner_epoch)

@@ -624,3 +624,102 @@ def test_replan_failure_keys_exclude_abandoned_candidates():
                             failed_candidate_signatures=signatures)
     assert runtime._request_replan(engine, state, 'increment_not_verified', {}, 'F') == 'harness_initialize'
     assert captured['failure_keys'] == ['A', 'F', 'S']
+
+
+class Killed(BaseException):
+    """模拟进程被杀：不经节点失败处理，Job 保持 RUNNING，只能经控制面停止后恢复。"""
+
+
+async def test_node_boundary_stop_keeps_sealed_input_for_scope_feedback(tmp_path, monkeypatch):
+    """coder 执行已封存、越界反馈未登记时进程被杀：节点边界停止须保留封存的冻结输入快照，恢复后越界反馈仍可登记。"""
+    engine, state, harness, scenario = await setup_job(tmp_path, 'scope')
+
+    def killed(*_args):
+        raise Killed('coder 执行已封存、越界反馈尚未登记')
+
+    with monkeypatch.context() as patch:
+        patch.setattr(harness, '_scope_feedback', killed)
+        with pytest.raises(Killed):
+            await engine.run(state)
+    assert harness.job(state).status == 'RUNNING'
+    current = engine.store.load(engine.current_run, state.scope_id)
+    with monkeypatch.context() as patch:
+        resumed = await control_resume(engine, current, harness, patch)
+    first = next(execution for execution in harness.store.list_executions(state.harness_job_id,
+                 scope_id=state.scope_id) if execution.node_kind == 'coder')
+    session = harness.store.get_session(first.session_id, scope_id=state.scope_id)
+    checkpoint = engine.artifacts.json(state.scope_id, session.run_id, first.checkpoint_ref)
+    assert checkpoint['recovery_reason'].startswith('node_boundary') and checkpoint['input_snapshot_ref']
+    await engine.run(resumed)
+    job = harness.job(resumed)
+    assert (job.status, job.plan_version) == ('COMPLETED', 2)
+
+
+async def test_stale_owner_cannot_quarantine_new_owner_workspace(tmp_path, monkeypatch):
+    """旧 owner 读到 PREPARED 后挂起，新 owner 恢复并正在建执行目录：旧 owner 迟到时须在执行锁内复核围栏而拒绝改名。"""
+    engine, state, harness, scenario = await setup_job(tmp_path, 'scope')
+    execution_request, captured = harness._execution_request, {}
+
+    def suspend(engine_view, current, session, execution, *args):
+        if execution.node_kind == 'initializer' and harness.job(current).pending_replan:
+            captured['call'] = (engine_view, current, session, execution, *args)
+            raise Crash('旧 owner 读到 PREPARED 后挂起')
+        return execution_request(engine_view, current, session, execution, *args)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(harness, '_execution_request', suspend)
+        await engine.run(state)
+    current = engine.store.load(engine.current_run, state.scope_id)
+    with monkeypatch.context() as patch:
+        await control_resume(engine, current, harness, patch)
+    _engine, stale_state, session, stale, *_rest = captured['call']
+    target = (harness._directory(stale_state.harness_job_id) / 'sessions' / session.session_id / 'executions'
+              / stale.execution_id)
+    target.mkdir(parents=True)
+    (target / 'new-owner.txt').write_text('新 owner 正在创建', encoding='utf-8')
+    with pytest.raises(HarnessConflict, match='owner/epoch'):
+        harness._execution_request(*captured['call'])
+    assert (target / 'new-owner.txt').is_file() and not list(target.parent.glob('*.orphan-*'))
+
+
+def take_over(harness, state):
+    """新 owner 已取得执行权：原子改写 Job 的 owner/epoch（等价于新进程完成 claim）。"""
+    job = harness.job(state)
+    with harness.store._atomic(job.job_id, state.scope_id):
+        current = harness.store.jobs[job.job_id]
+        current.status, current.owner, current.owner_epoch = 'RUNNING', 'new-owner', job.owner_epoch + 1
+    return job
+
+
+async def test_stale_owner_replan_interruption_does_not_pause_new_owner_run(tmp_path):
+    """重规划中旧 owner 迟到的 OSError：执行权已转移时不得把新 owner 的 Run 写成 PAUSED。"""
+    engine, state, harness, scenario = await setup_job(tmp_path, 'scope')
+    harness.owner = 'stale-owner'
+    job = take_over(harness, state)
+    with harness.store._atomic(job.job_id, state.scope_id):
+        harness.store.jobs[job.job_id].pending_replan = {'session_id': state.harness_session_id,
+                                                         'run_id': state.run_id}
+    before = engine.store.load(state.run_id, state.scope_id)
+    with pytest.raises(HarnessConflict, match='owner/epoch'):
+        harness_failure(engine, state, 'harness_initialize', OSError('旧 owner 迟到的中断'))
+    after = engine.store.load(state.run_id, state.scope_id)
+    assert (after.run_status, after.error) == (before.run_status, before.error)
+
+
+async def test_stale_seal_failure_does_not_block_new_owner(tmp_path, monkeypatch):
+    """封存刷盘时执行权已转移：异常分支须以原执行的 owner/epoch 阻断，不得用最新 revision 阻断新 owner 的 Job。"""
+    engine, state, harness, scenario = await setup_job(tmp_path, 'scope')
+    put = engine.put
+
+    def flush_after_takeover(current, value, *args, **options):
+        if options.get('name') == 'SDK执行结果':
+            take_over(harness, state)
+            raise OSError('结果刷盘失败')
+        return put(current, value, *args, **options)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(engine, 'put', flush_after_takeover)
+        with pytest.raises(HarnessConflict):
+            await engine.run(state)
+    job = harness.job(state)
+    assert (job.status, job.blocker, job.owner) == ('RUNNING', None, 'new-owner')
