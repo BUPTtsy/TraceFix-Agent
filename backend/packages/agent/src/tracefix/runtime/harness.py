@@ -1115,60 +1115,14 @@ class HarnessRuntime:
         active = [session for session in self.store.list_sessions(job.job_id, scope_id=state.scope_id)
                   if session.kind == 'coder' and session.status == 'RUNNING']
         if active:
-            session = active[0]
-            child = engine.store.load(session.run_id, state.scope_id)
-            if engine.workspace.root.as_posix() != engine.artifacts.json(child.scope_id,
-                    child.run_id, child.repo_snapshot_ref)['workspace_root']:
-                from tracefix.execution.workspace import Workspace
-                snapshot = engine.artifacts.json(child.scope_id, child.run_id, child.repo_snapshot_ref)
-                workspace = Workspace(Path(snapshot['workspace_root']), engine.workspace.allowed_files,
-                    protected_paths=engine.workspace.protected_paths)
-                workspace.repository_snapshot = snapshot
-                await self._rebind(engine, workspace, snapshot)
-            engine.current_run = child.run_id
-            return engine.output(child, engine.route(child))
+            return await self._resume_active_increment(engine, state, active[0])
         item = self.store.claim_work_item(job.job_id, job.revision, self.owner, scope_id=state.scope_id)
         self.owner_epoch = item.lease_epoch
         job = self.job(state)
         host = self._read(state)
         child = derive_run(state, rule_ids=state.rule_ids)
-        workspace, source = engine.workspace, engine.source
-        if host['lineage']:
-            last = host['lineage'][-1]
-            receipt = RevisionReceipt.model_validate(engine.artifacts.json(state.scope_id,
-                last['run_id'], last['ref']))
-            previous = None
-            if len(host['lineage']) > 1:
-                prior = host['lineage'][-2]
-                previous = RevisionReceipt.model_validate(engine.artifacts.json(state.scope_id,
-                    prior['run_id'], prior['ref']))
-            workspace, source = materialize_revision(receipt,
-                self._directory(job.job_id) / 'runs' / child.run_id / 'workspace', job=job,
-                project=engine.scopes.projects[state.scope_id],
-                original_snapshot=host['origin_snapshot'], previous=previous,
-                receipts=[RevisionReceipt.model_validate(engine.artifacts.json(state.scope_id,
-                    entry['run_id'], entry['ref'])) for entry in host['lineage']])
-        else:
-            from tracefix.execution.workspace import Workspace
-            workspace, source = Workspace.export(engine.scopes, engine.context, job.accepted_commit,
-                self._directory(job.job_id) / 'runs' / child.run_id / 'workspace')
-        child.harness_job_id = job.job_id
-        child.harness_task_id = item.harness_task_id
-        child.harness_stage = 'prepare_increment'
-        child.sdk_execution_id = None
-        child.source_manifest = digest(source)
-        child.repo_snapshot_ref = engine.artifacts.put(child.scope_id, child.run_id, source)
-        child.test_spec_ref = engine.artifacts.put(child.scope_id, child.run_id, host['frozen_spec'])
-        child.test_spec_hash = digest(host['frozen_spec'])
-        from tracefix.runtime.harness_finding import carry_finding_acceptance
-        try:
-            child = carry_finding_acceptance(engine, state, child, source)
-        except Exception:
-            current = self.job(state)
-            if current.status == 'RUNNING':
-                self.store.block_job(current.job_id, 'FINDING_ACCEPTANCE_BLOCKED',
-                    scope_id=state.scope_id, expected_revision=current.revision)
-            raise
+        workspace, source = self._increment_workspace(engine, state, job, host, child)
+        child = self._bind_increment_run(engine, state, job, item, host, child, source)
         await self._rebind(engine, workspace, source)
         session = self.store.create_session(HarnessSession(job_id=job.job_id, scope_id=state.scope_id,
             kind='coder', harness_task_id=item.harness_task_id, run_id=child.run_id,
@@ -1183,6 +1137,61 @@ class HarnessRuntime:
         engine.event(child, 'harness.task.claimed', {'harness_task_id': item.harness_task_id,
             'input_commit': session.input_commit, 'owner_epoch': session.owner_epoch})
         return engine.output(child, 'prepare')
+
+    async def _resume_active_increment(self, engine, state, session):
+        """已有运行中的 coder 会话：切回其子 Run，工作区根目录不同则按子 Run 冻结快照重新绑定。"""
+        child = engine.store.load(session.run_id, state.scope_id)
+        if engine.workspace.root.as_posix() != engine.artifacts.json(child.scope_id,
+                child.run_id, child.repo_snapshot_ref)['workspace_root']:
+            from tracefix.execution.workspace import Workspace
+            snapshot = engine.artifacts.json(child.scope_id, child.run_id, child.repo_snapshot_ref)
+            workspace = Workspace(Path(snapshot['workspace_root']), engine.workspace.allowed_files,
+                protected_paths=engine.workspace.protected_paths)
+            workspace.repository_snapshot = snapshot
+            await self._rebind(engine, workspace, snapshot)
+        engine.current_run = child.run_id
+        return engine.output(child, engine.route(child))
+
+    def _increment_workspace(self, engine, state, job, host, child):
+        """为新增量物化工作区：有已接纳 lineage 时按修订回执重建，否则从已接纳提交导出。"""
+        if host['lineage']:
+            last = host['lineage'][-1]
+            receipt = RevisionReceipt.model_validate(engine.artifacts.json(state.scope_id,
+                last['run_id'], last['ref']))
+            previous = None
+            if len(host['lineage']) > 1:
+                prior = host['lineage'][-2]
+                previous = RevisionReceipt.model_validate(engine.artifacts.json(state.scope_id,
+                    prior['run_id'], prior['ref']))
+            return materialize_revision(receipt,
+                self._directory(job.job_id) / 'runs' / child.run_id / 'workspace', job=job,
+                project=engine.scopes.projects[state.scope_id],
+                original_snapshot=host['origin_snapshot'], previous=previous,
+                receipts=[RevisionReceipt.model_validate(engine.artifacts.json(state.scope_id,
+                    entry['run_id'], entry['ref'])) for entry in host['lineage']])
+        from tracefix.execution.workspace import Workspace
+        return Workspace.export(engine.scopes, engine.context, job.accepted_commit,
+            self._directory(job.job_id) / 'runs' / child.run_id / 'workspace')
+
+    def _bind_increment_run(self, engine, state, job, item, host, child, source):
+        """把子 Run 绑定到领取的增量：冻结源码快照与 TestSpec，并继承 finding 验收（失败时阻断 Job）。"""
+        child.harness_job_id = job.job_id
+        child.harness_task_id = item.harness_task_id
+        child.harness_stage = 'prepare_increment'
+        child.sdk_execution_id = None
+        child.source_manifest = digest(source)
+        child.repo_snapshot_ref = engine.artifacts.put(child.scope_id, child.run_id, source)
+        child.test_spec_ref = engine.artifacts.put(child.scope_id, child.run_id, host['frozen_spec'])
+        child.test_spec_hash = digest(host['frozen_spec'])
+        from tracefix.runtime.harness_finding import carry_finding_acceptance
+        try:
+            return carry_finding_acceptance(engine, state, child, source)
+        except Exception:
+            current = self.job(state)
+            if current.status == 'RUNNING':
+                self.store.block_job(current.job_id, 'FINDING_ACCEPTANCE_BLOCKED',
+                    scope_id=state.scope_id, expected_revision=current.revision)
+            raise
 
     async def _rebind(self, engine, workspace, source):
         await engine.browser.close()
