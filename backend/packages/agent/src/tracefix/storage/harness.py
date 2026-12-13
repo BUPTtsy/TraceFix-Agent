@@ -11,13 +11,14 @@ from tracefix.runtime.harness_contracts import (
     UNSTARTED_RECOVERY, ExecutionAttempt, ExecutionCheckpoint, HarnessEvent, HarnessFeedback, HarnessJob,
     HarnessSession, HarnessWorkItem, InitializationManifest, SdkExecution, SessionHandoff,
     TaskPlan, VerificationRecord, VerificationEvidence, plan_fingerprint, planned_items_digest,
-    revision_failure_keys, scope_violation_failure,
+    revision_failure_keys, scope_violation_failure, snapshot_changes,
 )
 
 # 列举与领取的稳定顺序：Postgres 加载行序不保证，两种 store 统一按持久化字段排序。
+# 工作项以 harness_task_id 为次键：升级前的工作项 plan_order 均为 0，主键不可变且两种 store 都有，可给出同一全序。
 RECORD_ORDER = {'sessions': lambda session: session.owner_epoch,
                 'executions': lambda execution: (execution.owner_epoch, execution.invocation_no),
-                'items': lambda item: item.plan_order}
+                'items': lambda item: (item.plan_order, item.harness_task_id)}
 
 
 class HarnessConflict(ValueError):
@@ -181,9 +182,14 @@ class MemoryHarnessStore:
             self._event(job, 'harness.initialized', {'initialization_ref': initialization_ref})
             return job.model_copy(deep=True)
 
-    def block_job(self, job_id, blocker, *, scope_id, expected_revision):
+    def block_job(self, job_id, blocker, *, scope_id, expected_revision, owner=None, owner_epoch=None):
+        """owner/owner_epoch 给出时在同一事务内核对围栏：执行权已被新 owner 取得时拒绝阻断。"""
         with self._atomic(job_id, scope_id):
             job = self._job(job_id, scope_id)
+            if (owner is not None and job.owner not in {None, owner}
+                    or owner_epoch is not None and job.owner_epoch != owner_epoch):
+                raise HarnessConflict(f'阻断请求的 owner/epoch 已失效：job={job_id} blocker={blocker} '
+                                      f'owner={owner} owner_epoch={owner_epoch} current_epoch={job.owner_epoch}')
             self._cas(job, expected_revision)
             if job.status in {'COMPLETED', 'FAILED'}:
                 raise HarnessConflict('终态 Job 不能改写')
@@ -461,11 +467,23 @@ class MemoryHarnessStore:
             raise HarnessConflict('越界证据不得绑定已验证候选：' + context)
         failure = self.artifacts.json(session.scope_id, session.run_id, feedback.failure_ref)
         item = self.items[session.harness_task_id]
-        changed = failure.get('changed_files') if isinstance(failure.get('changed_files'), list) else []
+        changed = self._sealed_changes(session, execution, context)
         expected = scope_violation_failure(execution.execution_id, changed, item.writable_files)
         if (failure != expected or not changed or verification.patch_hash != digest(expected['changed_files'])
                 or not (expected['outside_files'] or expected['excess_count'])):
             raise HarnessConflict('越界证据与执行、实际改动或工作项授权不一致：' + context)
+
+    def _sealed_changes(self, session, execution, context):
+        """该次执行封存 checkpoint 中冻结输入快照与结束快照之间的实际改动；store 不访问工作区，
+        以宿主在执行封存时（越界判定之前）经围栏写入执行记录的快照工件为准，不采信反馈自报的改动集合。"""
+        if not execution.checkpoint_ref:
+            raise HarnessConflict('越界证据缺少该执行的封存快照：' + context)
+        checkpoint = self._artifact(ExecutionCheckpoint, session, execution.checkpoint_ref)
+        if checkpoint.execution_id != execution.execution_id or not checkpoint.input_snapshot_ref:
+            raise HarnessConflict('越界证据的封存快照不属于该执行或缺少冻结输入：' + context)
+        before, after = (self.artifacts.json(session.scope_id, session.run_id, ref)
+                         for ref in (checkpoint.input_snapshot_ref, checkpoint.workspace_snapshot_ref))
+        return snapshot_changes(before['entries'], after['entries'], before.get('exclusions', ()))
 
     def prepare_execution(self, session_id, node_kind, logical_invocation_id, input_hash, *, scope_id, expected_revision=None, owner=None):
         current = self.get_session(session_id, scope_id=scope_id)

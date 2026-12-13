@@ -39,6 +39,9 @@ REDACTED = '[REDACTED]'
 TRUNCATION_MARK = '…[截断]…'
 # 失败候选裁决：只有宿主完整验证失败的候选参与重复回放；纠偏中止的候选未经验证，只记为放弃。
 VERDICT_VERIFIED_FAILED, VERDICT_ABANDONED = 'verified_failed', 'abandoned'
+VERDICT_SCOPE_VIOLATION = 'scope_violation'
+# 重规划失败签名集合只登记确实失败的裁决（完整验证失败、越界/超量）；abandoned 未经验证，不是失败证据。
+REPLAN_FAILURE_VERDICTS = frozenset({VERDICT_VERIFIED_FAILED, VERDICT_SCOPE_VIOLATION})
 CORRECTION_AWAITING, CORRECTION_SETTLED = 'awaiting_verdict', 'settled'
 CHECK_LABELS = {'static': '静态检查', 'unit': '单元测试', 'build': '构建', 'health': '健康检查',
                 'original': '原问题重测', 'regression': '回归测试', 'behavior': '业务行为场景'}

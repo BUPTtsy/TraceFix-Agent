@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from fnmatch import fnmatchcase
 from pathlib import PurePosixPath
 from typing import Literal
 
@@ -229,13 +230,28 @@ def plan_fingerprint(plan):
 
 
 def planned_items_digest(items):
-    """planner 结构化输出与安装计划的工作项规范化摘要（按 ID 对齐，只比较计划字段，不含状态与租约）。"""
+    """planner 结构化输出与安装计划的工作项规范化摘要：只比较计划字段（不含状态与租约），
+    保留计划内顺序——领取按安装顺序进行，换序即是另一份计划。"""
     entries = []
     for item in items:
         identity = item.get('id', item.get('harness_task_id'))
         entries.append({'id': identity, **{field: item.get(field, '' if field == 'title' else [])
                                            for field in PLAN_ITEM_FIELDS}})
-    return digest(sorted(entries, key=lambda entry: str(entry['id'])))
+    return digest(entries)
+
+
+def unstarted_snapshot(execution):
+    """未启动执行的停止快照：没有工作区可冻结，改以该执行不可变的调用身份作为可核对内容。"""
+    return {'kind': UNSTARTED_RECOVERY, 'execution_id': execution.execution_id,
+            'session_id': execution.session_id, 'logical_invocation_id': execution.logical_invocation_id,
+            'invocation_no': execution.invocation_no, 'input_hash': execution.input_hash}
+
+
+def snapshot_changes(before_entries, after_entries, exclusions=()):
+    """两份完整快照之间内容或元数据变化的普通文件，与候选导出的改动判定一致（目录不计、排除规则命中不计）。"""
+    return sorted(relative for relative, entry in after_entries.items()
+                  if entry.get('kind') == 'file' and before_entries.get(relative) != entry
+                  and not any(fnmatchcase(relative, pattern) for pattern in exclusions))
 
 
 def revision_failure_keys(entry):
@@ -285,6 +301,8 @@ class ExecutionCheckpoint(ArtifactIdentity):
     owner_epoch: int
     status: ExecutionStatus
     workspace_snapshot_ref: str
+    # 封存时的冻结输入快照；store 据此与结束快照重算实际改动，复核越界证据。旧 checkpoint 无此字段。
+    input_snapshot_ref: str | None = None
     transcript_ref: str | None = None
     sdk_session_id: str | None = None
     event_cursor: int = 0

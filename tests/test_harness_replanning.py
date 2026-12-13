@@ -2,12 +2,18 @@ import json
 
 import pytest
 
+from types import SimpleNamespace
+
 from tests.test_harness_graph import create_harness_engine
-from tests.test_harness_store import coder, ledger, postgres_harness_pair  # noqa: F401  两种 store 共用夹具
-from tracefix.agents.claude_sdk_adapter import ExecutionResult
+from tests.test_harness_store import coder, initialized, ledger, postgres_harness_pair  # noqa: F401  两种 store 共用夹具
+from tracefix import harness_control
+from tracefix.agents.claude_sdk_adapter import ExecutionInspection, ExecutionResult
+from tracefix.execution.candidate_export import SDKWorkspace
 from tracefix.runtime.contracts import PATCH_FILE_LIMIT, digest
+from tracefix.runtime.harness import HarnessRuntime
 from tracefix.runtime.harness_contracts import (HarnessFeedback, HarnessSession, HarnessWorkItem, TaskPlan,
     VerificationRecord)
+from tracefix.runtime.node_executor import harness_failure
 from tracefix.storage.harness import HarnessConflict
 
 
@@ -204,10 +210,44 @@ async def test_loop_registered_before_run_update_is_completed_on_reentry(tmp_pat
     assert report_for(engine, harness, state)['outcome'] == 'LOOP_DETECTED'
 
 
+def loop_events(engine, run):
+    return [event for event in engine.store.trace(run.run_id, run.scope_id) if event['type'] == 'loop.detected']
+
+
+async def test_loop_event_lost_after_terminal_state_is_emitted_on_reentry(tmp_path, monkeypatch):
+    """Run 终态已保存而 loop.detected 未写入时崩溃：重入按事件本身去重补发，且只发一次。"""
+    engine, state, harness, scenario = await setup_job(tmp_path, 'equivalent')
+    emit = engine.event
+
+    def lose_loop_event(current, kind, payload=None):
+        if kind == 'loop.detected':
+            raise Crash('终态已保存、循环事件未写入')
+        return emit(current, kind, payload)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(engine, 'event', lose_loop_event)
+        await engine.run(state)
+    loop = harness.job(state).planning_loop
+    run = engine.store.load(loop['run_id'], state.scope_id)
+    assert run.outcome.value == 'LOOP_DETECTED' and not loop_events(engine, run)
+    await engine.run(engine.store.load(engine.current_run, state.scope_id))
+    await engine.run(engine.store.load(engine.current_run, state.scope_id))
+    event, = loop_events(engine, run)
+    assert (event['payload']['cause'], event['payload']['evidence_ref']) == (loop['cause'], loop['evidence_ref'])
+
+
 def crash_points(harness, state, boundary):
-    """按 boundary 在申请登记后、planner 已登记未启动、封存后写计划前、安装前、安装后或等待领取时注入一次中断。"""
+    """按 boundary 在申请登记后、planner 已登记未启动、执行目录已建而宿主记录未写、封存后写计划前、
+    安装前、安装后或等待领取时注入一次中断。"""
     install, initialize, request_replan = harness.store.install_plan, harness.initialize, harness.store.request_replan
     execution_request, proposed_plan = harness._execution_request, harness._proposed_plan
+    clean_execution = SDKWorkspace.clean_execution
+
+    def crash_created(workspace, execution_id):
+        created = clean_execution(workspace, execution_id)
+        if boundary == 'workspace_created' and harness.job(state).pending_replan:
+            raise Crash('planner 执行目录已创建、宿主记录尚未写入')
+        return created
 
     def crash_prepared(engine, current, session, execution, *args):
         if boundary == 'planner_prepared' and execution.node_kind == 'initializer' and harness.job(current).pending_replan:
@@ -243,11 +283,41 @@ def crash_points(harness, state, boundary):
 
     return [(harness.store, 'install_plan', crash_install), (harness.store, 'request_replan', crash_request),
             (harness, 'initialize', crash_waiting), (harness, '_execution_request', crash_prepared),
-            (harness, '_proposed_plan', crash_proposed)]
+            (harness, '_proposed_plan', crash_proposed), (SDKWorkspace, 'clean_execution', crash_created)]
 
 
-@pytest.mark.parametrize('boundary', ['after_request', 'planner_prepared', 'before_plan_ref', 'before_install',
-                                      'after_install', 'waiting'])
+async def control_resume(engine, state, harness, patch):
+    """经真实控制面 stop → resume.check → inspect 取得恢复凭据，再以新 owner 恢复同一逻辑调用。"""
+    restore = harness_control.restore_harness_runtime
+
+    async def stopped_inspection(execution_id):
+        return ExecutionInspection(execution_id=execution_id, status='STOPPED', active=False)
+
+    def restore_local(engine_view, current, *, store):
+        # 真实恢复路径只把运行器与宿主根目录替换为测试执行器与本测试的 harness 根目录。
+        runtime = restore(engine_view, current, store=store)
+        runtime.runner, runtime.root = (lambda _workspace: harness.runner), harness.root
+        return runtime
+
+    harness.runner.inspect = stopped_inspection
+    patch.setattr(harness_control, 'restore_harness_runtime', restore_local)
+    control = harness_control.HarnessControl(engine.store, engine.artifacts, harness.root.parent,
+                                             authority=harness.store)
+    # HarnessControl.engine 读取冻结配置中的 authorization，但该键在工件写入时被脱敏（既有缺陷，另行跟进）；
+    # 这里以本测试的真实 engine 代替控制面重建的 engine 视图，其余 stop/inspect/resume 均走真实控制面代码。
+    patch.setattr(control, 'engine', lambda _state: engine)
+    identity = harness_control.ControlIdentity(task_id='console-task', scope_id=state.scope_id)
+    view = await control.dispatch(harness_control.ControlRequest(operation='stop', fields=identity))
+    assert (view['control_status'], view['can_resume'], view['resume_blockers']) == ('STOPPED', True, [])
+    await control.dispatch(harness_control.ControlRequest(operation='resume.check', fields=identity))
+    job = harness.job(state)
+    inspection_ref = await control.inspect(job, control.state(job))
+    current = engine.store.load(engine.current_run, state.scope_id)
+    return harness.resume(engine, current, inspection_ref, owner='new-owner')
+
+
+@pytest.mark.parametrize('boundary', ['after_request', 'planner_prepared', 'workspace_created', 'before_plan_ref',
+                                      'before_install', 'after_install', 'waiting'])
 async def test_restart_reuses_revision_and_allows_stop(tmp_path, monkeypatch, boundary):
     engine, state, harness, scenario = await setup_job(tmp_path, 'scope')
     with monkeypatch.context() as patch:
@@ -259,10 +329,8 @@ async def test_restart_reuses_revision_and_allows_stop(tmp_path, monkeypatch, bo
         assert harness.job(state).status == 'RUNNING' and not harness.job(state).blocker
     current = engine.store.load(engine.current_run, state.scope_id)
     assert bool(harness.job(current).pending_replan) == (boundary != 'after_install')
-    assert (await harness.stop(engine, current)).status == 'STOPPED'
-    stopped, = [execution for execution in harness.store.list_executions(state.harness_job_id,
-                scope_id=state.scope_id) if execution.status == 'STOPPED']
-    resumed = harness.resume(engine, current, stopped.checkpoint_ref, owner='new-owner')
+    with monkeypatch.context() as patch:
+        resumed = await control_resume(engine, current, harness, patch)
     await engine.run(resumed)
     job = harness.job(resumed)
     assert job.status == 'COMPLETED' and job.plan_version == 2 and len(scenario.plans) == 2
@@ -294,14 +362,32 @@ def planner_items(title, task_id='merged'):
              'allowed_files': ['src/**'], 'writable_files': ['src/**']}]
 
 
-def seal_execution(ledger, session, node_kind, output):
-    """按真实状态迁移封存一次执行，结果工件与 SDK ExecutionResult 同形。"""
+FILE_ENTRY = {'kind': 'file', 'mode': 0o644, 'nlink': 1, 'size': 1, 'digest': 'input'}
+
+
+def sealed_checkpoint(ledger, session, execution, changed):
+    """宿主封存执行时写入的 checkpoint：冻结输入快照与执行结束快照，changed 为两者间实际变化的文件。"""
+    before = {'src': {**FILE_ENTRY, 'kind': 'directory', 'size': 0, 'digest': ''}, 'src/value.ts': FILE_ENTRY}
+    after = {**before, **{path: {**FILE_ENTRY, 'digest': 'changed'} for path in changed}}
+    refs = [ledger.artifacts.put(SCOPE, session.run_id, {'entries': entries, 'content_hash': digest(entries)})
+            for entries in (before, after)]
+    checkpoint = {'scope_id': SCOPE, 'job_id': 'job', 'session_id': session.session_id, 'run_id': session.run_id,
+                  'execution_id': execution.execution_id, 'owner_epoch': execution.owner_epoch,
+                  'status': 'SUCCEEDED', 'input_snapshot_ref': refs[0], 'workspace_snapshot_ref': refs[1],
+                  'writers_alive': False, 'artifacts_consistent': True}
+    return ledger.artifacts.put(SCOPE, session.run_id, checkpoint)
+
+
+def seal_execution(ledger, session, node_kind, output, changed=None):
+    """按真实状态迁移封存一次执行，结果工件与 SDK ExecutionResult 同形；changed 给出时同时封存快照 checkpoint。"""
     job = ledger.get_job('job', scope_id=SCOPE)
     execution = ledger.prepare_execution(session.session_id, node_kind, f'{node_kind}:{session.invocation_no}',
         node_kind + '-input', scope_id=SCOPE, owner='owner')
     result = ExecutionResult(execution_id=execution.execution_id, status='SUCCEEDED', structured_output=output)
-    result_ref = ledger.artifacts.put(SCOPE, session.run_id, result.model_dump(mode='json'))
-    for status, fields in (('STARTING', {}), ('RUNNING', {}), ('SUCCEEDED', {'result_ref': result_ref})):
+    sealed = {'result_ref': ledger.artifacts.put(SCOPE, session.run_id, result.model_dump(mode='json'))}
+    if changed is not None:
+        sealed['checkpoint_ref'] = sealed_checkpoint(ledger, session, execution, changed)
+    for status, fields in (('STARTING', {}), ('RUNNING', {}), ('SUCCEEDED', sealed)):
         execution = ledger.update_execution(execution.execution_id, scope_id=SCOPE,
             expected_revision=execution.revision, owner='owner', owner_epoch=job.owner_epoch, status=status, **fields)
     return execution
@@ -450,13 +536,94 @@ def allocate(ledger, session, feedback_ref):
                                       feedback_ref=feedback_ref)
 
 
-@pytest.mark.parametrize('forged', ['arbitrary', 'wrong_outside', 'other_execution'])
+@pytest.mark.parametrize('forged', ['arbitrary', 'wrong_outside', 'other_execution', 'no_real_diff'])
 def test_store_scope_feedback_requires_bound_violation_evidence(ledger, forged):
+    """越界证据须与该执行封存的输入/结束快照之间的实际差异一致；自报的改动集合本身不可信。"""
     session = coder(ledger)
-    execution = seal_execution(ledger, session, 'coder', {'summary': '候选'})
+    if forged == 'no_real_diff':
+        unchanged = seal_execution(ledger, session, 'coder', {'summary': '候选'}, changed=[])
+        with pytest.raises(HarnessConflict, match='越界证据'):
+            allocate(ledger, session, scope_feedback(ledger, session, unchanged, scope_failure(unchanged.execution_id)))
+        return
+    execution = seal_execution(ledger, session, 'coder', {'summary': '候选'}, changed=CHANGED)
     valid = scope_failure(execution.execution_id)
     failures = {'arbitrary': {'note': '任意可读工件'}, 'wrong_outside': {**valid, 'outside_files': []},
                 'other_execution': {**valid, 'execution_id': 'sdkexec_other'}}
     with pytest.raises(HarnessConflict, match='越界证据'):
         allocate(ledger, session, scope_feedback(ledger, session, execution, failures[forged]))
     assert allocate(ledger, session, scope_feedback(ledger, session, execution, valid)).invocation_no == 2
+
+
+def test_store_install_requires_planner_item_order(ledger):
+    """计划顺序是计划内容的一部分：同一组工作项换序安装也与封存输出不一致。"""
+    session = coder(ledger)
+    request(ledger, session, replan_evidence(ledger, session, 'key-1'))
+    items = planner_items('合并修复', 'merged') + planner_items('后续', 'later')
+    seal_planner(ledger, session, items)
+    with pytest.raises(HarnessConflict, match='封存输出'):
+        install(ledger, revised_plan(ledger, session, items[::-1]))
+    assert install(ledger, revised_plan(ledger, session, items)).plan_version == 2
+
+
+def test_store_legacy_items_without_plan_order_use_task_id_tiebreak(ledger):
+    """升级前写入的工作项 plan_order 均为 0：列举与领取按 (plan_order, harness_task_id) 定序，与写入顺序无关。"""
+    job = initialized(ledger)
+    with ledger._atomic('job', SCOPE):
+        legacy = ledger.items.pop('one').model_copy(update={'plan_order': 0})
+        for task_id in ('zz-legacy', 'one', 'aa-legacy'):
+            ledger.items[task_id] = legacy.model_copy(update={'harness_task_id': task_id})
+    assert [item.harness_task_id for item in ledger.list_work_items('job', scope_id=SCOPE)] == [
+        'aa-legacy', 'one', 'zz-legacy']
+    assert ledger.claim_work_item('job', job.revision, 'owner', scope_id=SCOPE).harness_task_id == 'aa-legacy'
+
+
+def test_store_block_job_fenced_by_owner_epoch(ledger):
+    """带 owner/epoch 的阻断在 store 内原子核对围栏；旧 owner 或旧 epoch 不得阻断当前执行者的 Job。"""
+    coder(ledger)
+    job = ledger.get_job('job', scope_id=SCOPE)
+    for owner, epoch in (('stale-owner', job.owner_epoch), ('owner', job.owner_epoch - 1)):
+        with pytest.raises(HarnessConflict, match='owner/epoch'):
+            ledger.block_job('job', 'HARNESS_NODE_FAILED', scope_id=SCOPE, expected_revision=job.revision,
+                             owner=owner, owner_epoch=epoch)
+    assert ledger.get_job('job', scope_id=SCOPE).status == 'RUNNING'
+    blocked = ledger.block_job('job', 'HARNESS_NODE_FAILED', scope_id=SCOPE, expected_revision=job.revision,
+                               owner='owner', owner_epoch=job.owner_epoch)
+    assert (blocked.status, blocked.blocker) == ('BLOCKED', 'HARNESS_NODE_FAILED')
+
+
+async def test_stale_owner_node_failure_does_not_block_new_owner(tmp_path):
+    """旧执行者迟到的节点失败：围栏已被新 owner 取得时不得把新 owner 的 Job 改为 BLOCKED。"""
+    engine, state, harness, scenario = await setup_job(tmp_path, 'scope')
+    job = harness.job(state)
+    harness.owner = 'stale-owner'
+    with harness.store._atomic(job.job_id, state.scope_id):
+        current = harness.store.jobs[job.job_id]
+        current.status, current.owner, current.owner_epoch = 'RUNNING', 'new-owner', job.owner_epoch + 1
+    with pytest.raises(HarnessConflict, match='owner/epoch'):
+        harness_failure(engine, state, 'harness_code', HarnessConflict('SDK 旧执行者结果已失效'))
+    job = harness.job(state)
+    assert (job.status, job.blocker, job.owner) == ('RUNNING', None, 'new-owner')
+
+
+def test_replan_failure_keys_exclude_abandoned_candidates():
+    """重规划登记的失败签名集合只含已验证失败与越界；纠偏放弃（abandoned）的候选不是失败证据。"""
+    captured = {}
+    runtime = object.__new__(HarnessRuntime)
+    runtime.owner = 'owner'
+    job = SimpleNamespace(job_id='job', revision=3, owner_epoch=2, plan_version=1, pending_replan=None)
+    runtime._check = lambda _engine, _state: job
+    runtime._read = lambda _state: {'lineage': []}
+
+    def request_replan(session_id, evidence, **_fence):
+        captured.update(evidence)
+        return SimpleNamespace(planning_loop=None)
+
+    runtime.store = SimpleNamespace(list_work_items=lambda *_args, **_options: [], request_replan=request_replan)
+    engine = SimpleNamespace(put=lambda *_args, **_options: 'context-ref', changed=lambda current, **_fields: current,
+                             output=lambda _current, node: node)
+    signatures = [{'harness_task_id': 'task', 'match_key': key, 'verdict': verdict, 'failure_ref': key + '-ref'}
+                  for key, verdict in (('A', 'verified_failed'), ('K', 'abandoned'), ('S', 'scope_violation'))]
+    state = SimpleNamespace(harness_task_id='task', harness_session_id='session', scope_id=SCOPE,
+                            failed_candidate_signatures=signatures)
+    assert runtime._request_replan(engine, state, 'increment_not_verified', {}, 'F') == 'harness_initialize'
+    assert captured['failure_keys'] == ['A', 'F', 'S']

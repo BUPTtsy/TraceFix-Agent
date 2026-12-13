@@ -15,7 +15,7 @@ from tracefix.execution.workspace import Workspace
 from tracefix.runtime.contracts import Contract
 from tracefix.runtime.harness import pending_harness_operations
 from tracefix.runtime.harness_bootstrap import restore_harness_runtime
-from tracefix.runtime.harness_contracts import ExecutionCheckpoint
+from tracefix.runtime.harness_contracts import UNSTARTED_RECOVERY, ExecutionCheckpoint, unstarted_snapshot
 from tracefix.service.delivery import approval_view, delivery_record
 from tracefix.storage.artifacts import Artifacts
 from tracefix.storage.harness import HarnessConflict, PostgresHarnessStore
@@ -144,6 +144,9 @@ class HarnessControl:
                     or not checkpoint.artifacts_consistent or checkpoint.status != 'STOPPED'
                     or checkpoint.execution_id != execution.execution_id):
                 raise ValueError('执行 checkpoint 缺少一致的安全停止证据')
+            if checkpoint.recovery_reason == UNSTARTED_RECOVERY:
+                self._require_unstarted(state, execution, checkpoint)
+                return execution.checkpoint_ref
             engine = self.engine(state)
             snapshot = self.artifacts.json(state.scope_id, state.run_id, checkpoint.workspace_snapshot_ref)
             workspace = SDKWorkspace.load(Path(execution.workspace_ref), engine.workspace)
@@ -164,6 +167,16 @@ class HarnessControl:
             self.block(job, 'EXECUTOR_STATE_UNKNOWN')
             raise HarnessConflict('原执行者尚未确认结束')
         return execution.checkpoint_ref
+
+    def _require_unstarted(self, state, execution, checkpoint):
+        """未启动执行没有工作区可核对：停止快照须正是该执行的调用身份，且执行记录与 checkpoint 无任何启动痕迹
+        （STARTING 才写入工作区引用、SDK 会话、结果与 transcript）。"""
+        snapshot = self.artifacts.json(state.scope_id, state.run_id, checkpoint.workspace_snapshot_ref)
+        traces = (execution.workspace_ref, execution.sdk_session_id, execution.result_ref, execution.transcript_ref,
+                  checkpoint.sdk_session_id, checkpoint.transcript_ref)
+        if snapshot != unstarted_snapshot(execution) or any(traces) or execution.status != 'STOPPED':
+            raise ValueError(f'未启动执行的停止证据不一致：job={execution.job_id} '
+                             f'session={execution.session_id} execution={execution.execution_id}')
 
     def approval(self, job):
         """交付审批子集；控制面刷新时据此保留 waiting_approval，而不是覆盖为 completed。"""

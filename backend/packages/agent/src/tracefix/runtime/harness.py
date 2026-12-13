@@ -20,7 +20,7 @@ from tracefix.runtime.contracts import Outcome, Phase, RunState, RunStatus, dige
 from tracefix.runtime.harness_contracts import (UNSTARTED_RECOVERY, HarnessFeedback, HarnessJob, HarnessSession,
     HarnessWorkItem, InitializationManifest, SessionHandoff, TaskPlan, VerificationCommand,
     VerificationRecord, ExecutionCheckpoint, revision_failure_keys, scope_violation_failure,
-    scope_violation_identity)
+    scope_violation_identity, unstarted_snapshot)
 from tracefix.storage.artifacts import redact, sanitize
 from tracefix.storage.harness import HarnessConflict
 
@@ -300,6 +300,8 @@ class HarnessRuntime:
         self.worker_capabilities = worker_capabilities
         self.root = plain_root(root)
         self.owner = owner or new_id('howner')
+        # 本运行时最近一次领取（claim_work_item / claim_resume）取得的 owner epoch；未领取前为 None。
+        self.owner_epoch = None
         self.final_verifier = final_verifier or self._final_verification
         self.rebind = rebind
         self.projector = projector
@@ -514,8 +516,7 @@ class HarnessRuntime:
         而 worker 只在 STARTING 落盘后启动，故可证明从未有写入者；无需中断，直接出具可由 store 核对的停止证据。"""
         session = self.store.get_session(execution.session_id, scope_id=state.scope_id)
         stop_state = state.model_copy(update={'run_id': session.run_id, 'harness_session_id': session.session_id})
-        snapshot_ref = engine.put(stop_state, {'kind': UNSTARTED_RECOVERY, 'execution_id': execution.execution_id},
-                                  name='未启动执行停止快照')
+        snapshot_ref = engine.put(stop_state, unstarted_snapshot(execution), name='未启动执行停止快照')
         pending = pending_harness_operations(engine.store, state)
         checkpoint_execution = execution.model_copy(update={'pending_operations': sorted(
             set(execution.pending_operations) | set(pending))})
@@ -534,7 +535,7 @@ class HarnessRuntime:
         """以新的 owner epoch 恢复已确认停止的同一逻辑 invocation。"""
         job = self.job(state)
         try:
-            self.store.claim_resume(job.job_id, job.revision, owner or self.owner,
+            claimed = self.store.claim_resume(job.job_id, job.revision, owner or self.owner,
                 scope_id=state.scope_id, inspection_ref=inspection_ref)
         except (OSError, ValueError) as error:
             if not isinstance(error, HarnessConflict):
@@ -542,7 +543,7 @@ class HarnessRuntime:
                 self.store.block_job(job.job_id, 'RECOVERY_ARTIFACTS_MISSING', scope_id=state.scope_id,
                     expected_revision=current.revision)
             raise
-        self.owner = owner or self.owner
+        self.owner, self.owner_epoch = owner or self.owner, claimed.owner_epoch
         return engine.changed(state, run_status=RunStatus.RUNNING)
 
     def _update_execution(self, state, execution, status, **fields):
@@ -586,7 +587,7 @@ class HarnessRuntime:
         return confirmed
 
     def _checkpoint(self, engine, state, session, execution, sdk_workspace, result, snapshot_ref,
-                    *, writers_stopped=False, recovery_reason=None):
+                    *, writers_stopped=False, recovery_reason=None, input_snapshot_ref=None):
         transcript_ref = None
         if result.transcript_ref:
             transcript = Path(result.transcript_ref)
@@ -605,7 +606,7 @@ class HarnessRuntime:
                 cursor = 0
         identity = self._identity(state, session)
         checkpoint = ExecutionCheckpoint(**identity, execution_id=execution.execution_id,
-            owner_epoch=execution.owner_epoch, status=result.status,
+            owner_epoch=execution.owner_epoch, status=result.status, input_snapshot_ref=input_snapshot_ref,
             workspace_snapshot_ref=snapshot_ref, transcript_ref=transcript_ref,
             sdk_session_id=result.sdk_session_id, event_cursor=cursor,
             stop_request_id=self.job(state).stop_request_id,
@@ -704,6 +705,9 @@ class HarnessRuntime:
         existing = host['executions'].get(execution.execution_id)
         prior = [entry for entry in host['executions'].values()
                  if entry['session_id'] == session.session_id and entry is not existing]
+        if not existing:
+            self._quarantine_orphan(state, execution,
+                Path(prior[-1]['directory']).parent / execution.execution_id if prior else directory)
         if existing and Path(existing['directory']).is_dir():
             sdk_workspace = SDKWorkspace.load(Path(existing['directory']), engine.workspace)
             prior_sdk_session = (execution.sdk_session_id if execution.status == 'STARTING'
@@ -741,6 +745,18 @@ class HarnessRuntime:
             'prompt': prompt, 'input_hash': input_hash}
         self._write(state, host)
         return sdk_workspace, request
+
+    @staticmethod
+    def _quarantine_orphan(state, execution, target):
+        """宿主记录写入前崩溃会留下无记录的执行目录。执行仍为 PREPARED 且无工作区引用与 SDK 会话时
+        （STARTING 落盘后 worker 才启动），可证明无写入者：改名隔离留作审计，再按全新执行重建；否则拒绝。"""
+        if not target.exists():
+            return
+        context = (f'job={state.harness_job_id} session={execution.session_id} '
+                   f'execution={execution.execution_id} status={execution.status}')
+        if execution.status != 'PREPARED' or execution.workspace_ref or execution.sdk_session_id:
+            raise HarnessConflict('执行目录无宿主记录但执行已有启动痕迹：' + context)
+        target.rename(target.with_name(f'{target.name}.orphan-{new_id("quarantine")}'))
 
     async def _start_execution(self, engine, state, execution, sdk_workspace):
         runner = self._execution_runner(sdk_workspace, execution)
@@ -819,8 +835,11 @@ class HarnessRuntime:
             snapshot = sdk_workspace.freeze()
             snapshot_value = snapshot.model_dump() if hasattr(snapshot, 'model_dump') else snapshot
             snapshot_ref = engine.put(state, snapshot_value, name='执行完整快照')
+            # 封存冻结输入快照：store 据此与结束快照重算实际改动，复核越界证据（不采信自报改动集合）。
+            input_snapshot_ref = engine.put(state, {**sdk_workspace.input_snapshot.model_dump(),
+                'exclusions': list(sdk_workspace.exclusions)}, name='执行冻结输入快照')
             checkpoint_ref = self._checkpoint(engine, state, session, execution, sdk_workspace, result,
-                snapshot_ref, writers_stopped=writers_stopped)
+                snapshot_ref, writers_stopped=writers_stopped, input_snapshot_ref=input_snapshot_ref)
             result_ref = engine.put(state, result.model_dump(mode='json'), name='SDK执行结果')
             execution = self._update_execution(state, execution, result.status,
                 result_ref=result_ref, sdk_session_id=result.sdk_session_id,
@@ -866,7 +885,9 @@ class HarnessRuntime:
     async def initialize(self, engine, state):
         job = self._check(engine, state)
         if job.pending_replan:
-            return await self._revise_plan(engine, state, job)
+            prompt, schema = self._revision_input(engine, state, job)
+            state, execution, result = await self._execute(engine, state, 'initializer', prompt, output_schema=schema)
+            return self._install_revision(engine, state, job, execution, result)
         if job.plan_history and job.plan_history[-1].get('parent_version') and (
                 job.plan_history[-1]['session_id'] == state.harness_session_id):
             return self._installed_revision(engine, state, job)
@@ -941,14 +962,17 @@ class HarnessRuntime:
         return validate_plan(TaskPlan(**self._identity(state), plan_version=job.plan_version + 1,
             acceptance_refs=refs, work_items=items), job, engine.workspace)
 
-    async def _revise_plan(self, engine, state, job):
+    def _revision_input(self, engine, state, job):
+        """重规划前核对意图归属与初始化仍有效，返回只读 planner 的输入。"""
         if job.pending_replan['session_id'] != state.harness_session_id:
             raise HarnessConflict(f'重规划意图与当前会话不一致：job={job.job_id} '
                 f'intent_session={job.pending_replan["session_id"]} session={state.harness_session_id} '
                 f'plan_version={job.plan_version}')
         self.require_current_initialization(engine, state)
-        prompt, schema = self._planner_prompt(engine, state, job)
-        state, execution, result = await self._execute(engine, state, 'initializer', prompt, output_schema=schema)
+        return self._planner_prompt(engine, state, job)
+
+    def _install_revision(self, engine, state, job, execution, result):
+        """把封存的 planner 输出写成计划工件并按 owner/epoch 安装；等价或相邻失败由 store 判为循环。"""
         proposal = self._planner_output(engine, state, execution, result)
         command_suggestions(proposal['commands'], engine.profile)
         host = self._read(state)
@@ -975,6 +999,8 @@ class HarnessRuntime:
         return engine.output(state, 'harness_claim')
 
     def _request_replan(self, engine, state, reason, failure, failure_key):
+        from tracefix.runtime.harness_feedback import REPLAN_FAILURE_VERDICTS
+
         job = self._check(engine, state)
         if job.pending_replan:
             return engine.output(state, 'harness_initialize')
@@ -995,9 +1021,10 @@ class HarnessRuntime:
         references = [reference] + [entry['failure_ref'] for entry in entries]
         if failure.get('handoff_ref'):
             references.append(failure['handoff_ref'])
+        failed = [entry for entry in entries if entry.get('verdict') in REPLAN_FAILURE_VERDICTS]
         evidence = {'reason': reason, 'failure_key': failure_key, 'evidence_ref': reference,
                     'failure_refs': list(dict.fromkeys(references)),
-                    'failure_keys': sorted({entry['match_key'] for entry in entries} | {failure_key})}
+                    'failure_keys': sorted({entry['match_key'] for entry in failed} | {failure_key})}
         pending = self.store.request_replan(state.harness_session_id, evidence, scope_id=state.scope_id,
             expected_revision=job.revision, owner=self.owner, owner_epoch=job.owner_epoch)
         if pending.planning_loop:
@@ -1006,12 +1033,17 @@ class HarnessRuntime:
         return engine.output(state, 'harness_initialize')
 
     def _end_planning_loop(self, engine, state, job):
-        """把 store 已登记的重规划循环投影到 Run：LOOP_DETECTED 终态与 loop.detected 事件只写一次。"""
+        """把 store 已登记的重规划循环投影到 Run：LOOP_DETECTED 终态与 loop.detected 事件各自去重、各写一次
+        （崩溃可能落在终态保存之后、事件写入之前）。"""
+        loop = job.planning_loop
         if state.outcome != Outcome.LOOP_DETECTED or state.harness_stage != 'planning_loop':
             state = engine.changed(state, phase=Phase.FINALIZE, harness_stage='planning_loop',
                 outcome=Outcome.LOOP_DETECTED, run_status=RunStatus.ABNORMAL, abnormal_termination=True,
-                error='重规划循环：' + job.planning_loop['cause'], error_details=job.planning_loop)
-            engine.event(state, 'loop.detected', job.planning_loop)
+                error='重规划循环：' + loop['cause'], error_details=loop)
+        if not any(event['type'] == 'loop.detected' and event['payload'].get('cause') == loop['cause']
+                   and event['payload'].get('evidence_ref') == loop['evidence_ref']
+                   for event in engine.store.trace(state.run_id, state.scope_id)):
+            engine.event(state, 'loop.detected', loop)
         return engine.output(state, 'harness_finalize')
 
     def resume_planning_loop(self, engine, state, job):
@@ -1096,6 +1128,7 @@ class HarnessRuntime:
             engine.current_run = child.run_id
             return engine.output(child, engine.route(child))
         item = self.store.claim_work_item(job.job_id, job.revision, self.owner, scope_id=state.scope_id)
+        self.owner_epoch = item.lease_epoch
         job = self.job(state)
         host = self._read(state)
         child = derive_run(state, rule_ids=state.rule_ids)

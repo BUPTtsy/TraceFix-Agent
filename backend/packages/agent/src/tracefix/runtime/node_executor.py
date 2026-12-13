@@ -91,8 +91,10 @@ def harness_failure(engine, state, node, error):
     job = engine.harness.job(state)
     interrupted_plan = replan_interrupted(job, state, node, error)
     if job.status == 'RUNNING' and not interrupted_plan:
+        # 以本运行时取得的 owner/epoch 原子阻断：执行权已被新 owner 取得时 store 拒绝，旧进程带冲突结束。
         engine.harness.store.block_job(job.job_id, 'HARNESS_NODE_FAILED',
-            scope_id=state.scope_id, expected_revision=job.revision)
+            scope_id=state.scope_id, expected_revision=job.revision,
+            owner=engine.harness.owner, owner_epoch=engine.harness.owner_epoch)
     current = engine.store.load(state.run_id, state.scope_id)
     if str(current.run_status) in TERMINAL_STATUSES:
         return engine.output(current, 'end')
